@@ -1,4 +1,4 @@
-import { IsEnum, IsOptional, IsString } from "class-validator";
+import { IsEnum, IsOptional, IsString, ValidateIf } from "class-validator";
 import { EGender } from "../enums/gender.enum";
 export class UpdateUserProfileRequest {
     @IsString()
@@ -9,9 +9,10 @@ export class UpdateUserProfileRequest {
     @IsOptional()
     phone?: string;
 
+    @ValidateIf((_, value) => value !== null && value !== undefined)
     @IsString()
     @IsOptional()
-    avatar?: string;
+    avatar?: string | null;
 
     @IsEnum(EGender, { message: 'Vui lòng nhập giới tính hợp lệ' })
     @IsOptional()

@@ -1,6 +1,6 @@
-import { IsString, IsNotEmpty, IsOptional, IsNumber, IsBoolean, IsInt, IsUrl, IsUUID, Min } from 'class-validator';
+import { IsString, IsNotEmpty, IsOptional, IsNumber, IsBoolean, IsInt, IsUrl, IsUUID, Min, ValidateIf } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 
 export class CreateMenuItemDto {
   @ApiProperty({ description: 'Tên món ăn' })
@@ -27,9 +27,17 @@ export class CreateMenuItemDto {
   originalPrice?: number;
 
   @ApiPropertyOptional({ description: 'URL ảnh món ăn (Cloudinary)' })
-  @IsUrl()
+  @Transform(({ value }: { value: unknown }) => {
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      return trimmed.length > 0 ? trimmed : null;
+    }
+    return null;
+  })
+  @ValidateIf((_, value) => value !== null && value !== undefined)
+  @IsUrl({}, { message: 'URL ảnh món ăn không hợp lệ' })
   @IsOptional()
-  imageUrl?: string;
+  imageUrl?: string | null;
 
   @ApiPropertyOptional({ description: 'Món nổi bật / bán chạy', default: false })
   @IsBoolean()
