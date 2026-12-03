@@ -4,7 +4,7 @@ import {
   IsUUID,
   IsOptional,
   IsEmail,
-  IsEnum,
+  IsIn,
   IsInt,
   Min,
   Max,
@@ -24,9 +24,10 @@ export class PreOrderItemDto {
   @IsNotEmpty()
   menuItemId: string;
 
-  @ApiProperty({ description: 'Số lượng món', default: 1 })
+  @ApiProperty({ description: 'Số lượng món', default: 1, minimum: 1, maximum: 99 })
   @IsInt()
   @Min(1)
+  @Max(99, { message: 'Số lượng tối đa mỗi món là 99.' })
   quantity: number;
 
   @ApiPropertyOptional({ description: 'Ghi chú cho món' })
@@ -106,6 +107,7 @@ export class CreateReservationDto {
 
   @ApiPropertyOptional({ description: 'Danh sách món ăn gọi trước', type: [PreOrderItemDto] })
   @IsArray()
+  @ArrayMaxSize(50, { message: 'Chỉ được đặt trước tối đa 50 món mỗi đơn.' })
   @ValidateNested({ each: true })
   @Type(() => PreOrderItemDto)
   @IsOptional()
@@ -113,10 +115,12 @@ export class CreateReservationDto {
 
   @ApiPropertyOptional({
     description: 'Cổng thanh toán tiền cọc trực tuyến (MOMO, SEPAY)',
-    enum: PaymentProvider,
+    enum: [PaymentProvider.MOMO, PaymentProvider.SEPAY],
     example: PaymentProvider.MOMO,
   })
   @IsOptional()
-  @IsEnum(PaymentProvider, { message: 'Cổng thanh toán phải là MOMO hoặc SEPAY' })
+  @IsIn([PaymentProvider.MOMO, PaymentProvider.SEPAY], {
+    message: 'Cổng thanh toán phải là MOMO hoặc SEPAY',
+  })
   paymentProvider?: PaymentProvider;
 }

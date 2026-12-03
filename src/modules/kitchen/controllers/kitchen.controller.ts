@@ -5,6 +5,7 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  ParseUUIDPipe,
   Patch,
   Query,
   UseGuards,
@@ -14,12 +15,13 @@ import { KitchenService } from '../services/kitchen.service';
 import { QueryKitchenQueueDto } from '../dtos/query-kitchen-queue.dto';
 import { UpdateKitchenItemStatusDto } from '../dtos/update-kitchen-item-status.dto';
 import { UpdateKitchenBatchStatusDto } from '../dtos/update-kitchen-batch-status.dto';
+import { UpdateKitchenPickupStatusDto } from '../dtos/update-kitchen-pickup-status.dto';
 import { ResponseMessage } from 'src/core/common/decorators/response-message.decorator';
 import { CurrentUser } from 'src/core/common/decorators/current-user.decorator';
 import { JwtAuthGuard } from 'src/core/common/guards/jwt-auth.guard';
 import { RolesGuard } from 'src/core/common/guards/roles.guard';
 import { Roles } from 'src/core/common/decorators/roles.decorator';
-import { PickupOrderStatus, Role } from '@prisma/client';
+import { Role } from '@prisma/client';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
 
 @ApiTags('Kitchen Order Queue Management')
@@ -46,7 +48,7 @@ export class KitchenController {
   @ApiOperation({ summary: 'Bếp trưởng cập nhật trạng thái của từng món ăn riêng lẻ' })
   @ResponseMessage('Cập nhật trạng thái món ăn thành công.')
   async updateOrderItemStatus(
-    @Param('orderItemId') orderItemId: string,
+    @Param('orderItemId', ParseUUIDPipe) orderItemId: string,
     @Body() dto: UpdateKitchenItemStatusDto,
     @CurrentUser() user: ICurrentUser,
   ) {
@@ -58,7 +60,7 @@ export class KitchenController {
   @ApiOperation({ summary: 'Bếp trưởng cập nhật trạng thái cho toàn bộ món trong một đợt gọi món' })
   @ResponseMessage('Cập nhật trạng thái đợt gọi món thành công.')
   async updateOrderBatchStatus(
-    @Param('batchId') batchId: string,
+    @Param('batchId', ParseUUIDPipe) batchId: string,
     @Body() dto: UpdateKitchenBatchStatusDto,
     @CurrentUser() user: ICurrentUser,
   ) {
@@ -70,11 +72,10 @@ export class KitchenController {
   @ApiOperation({ summary: 'Bếp cập nhật trạng thái đơn mang về (PREPARING hoặc READY)' })
   @ResponseMessage('Cập nhật trạng thái đơn mang về thành công.')
   async updatePickupOrderStatus(
-    @Param('pickupOrderId') pickupOrderId: string,
-    @Body('status') status: PickupOrderStatus,
+    @Param('pickupOrderId', ParseUUIDPipe) pickupOrderId: string,
+    @Body() dto: UpdateKitchenPickupStatusDto,
     @CurrentUser() user: ICurrentUser,
   ) {
-    return this.kitchenService.updatePickupOrderStatus(pickupOrderId, status, user);
+    return this.kitchenService.updatePickupOrderStatus(pickupOrderId, dto.status, user);
   }
 }
-

@@ -6,6 +6,7 @@ import {
   ForbiddenException,
   UnauthorizedException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { CreateReservationDto, PreOrderItemDto } from '../dto/create-reservation.dto';
 import { QueryReservationDto } from '../dto/query-reservation.dto';
@@ -22,17 +23,23 @@ import {
 import { TablesService } from 'src/modules/tables/services/tables.service';
 import { UpdateReservationStatusDto } from '../dto/update-reservation-status.dto';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
+import {
+  assertBranchAccess,
+  resolveScopedBranchId,
+} from 'src/core/common/helpers/branch-access.helper';
 import { TableLockService } from 'src/modules/tables/services/table-lock.service';
 import { TablesGateway } from 'src/gateway/tables.gateway';
 import { PaymentsService } from 'src/modules/payments/services/payments.service';
 import {
+  ACTIVE_RESERVATION_STATUSES,
   MAX_RESERVATION_TABLES,
+  VALID_RESERVATION_TRANSITIONS,
   generateReservationCode,
   getLocalNow,
   getReservationTableIds,
   hasReservationStarted,
-  timeStringToMinutes,
   toDateOnly,
+  timeStringToMinutes,
 } from '../helpers/reservation.helper';
 import { ReservationAvailabilityService } from './reservation-availability.service';
 
@@ -41,8 +48,11 @@ import { DineInService } from 'src/modules/dine-in/services/dine-in.service';
 import { NotificationsService } from 'src/modules/notifications/services/notifications.service';
 import { Logger } from '@nestjs/common';
 import {
+  RESERVATION_FULL_INCLUDE,
   RESERVATION_LIST_INCLUDE,
+  RESERVATION_WITH_USER_INCLUDE,
   buildReservationConfirmedMailPayload,
+  enrichMyReservationItem,
 } from '../helpers/reservation-bill.helper';
 import {
   generateReservationQrPngBuffer,
@@ -56,16 +66,6 @@ const ORDER_ALLOWED_STATUSES: ReservationStatus[] = [
   ReservationStatus.PENDING,
   ReservationStatus.CONFIRMED,
 ];
-
-type CreatedReservationPayload = Prisma.ReservationGetPayload<{
-  include: {
-    branch: true;
-    tableType: true;
-    table: true;
-    reservationTables: { include: { table: { include: { tableType: true } } } };
-    orders: { include: { menuItem: true } };
-  };
-}>;
 
 @Injectable()
 export class ReservationsService {
@@ -81,6 +81,7 @@ export class ReservationsService {
     private readonly dineInService: DineInService,
     private readonly paymentsService: PaymentsService,
     private readonly notificationsService: NotificationsService,
+    private readonly configService: ConfigService,
   ) {}
 
   async createReservation(
@@ -260,18 +261,9 @@ export class ReservationsService {
       throw err;
     }
 
-    const created: CreatedReservationPayload | null = await this.prisma.reservation.findUnique({
+    const created = await this.prisma.reservation.findUnique({
       where: { id: createdId },
-      include: {
-        branch: true,
-        tableType: true,
-        table: true,
-        reservationTables: {
-          include: { table: { include: { tableType: true } } },
-          orderBy: { createdAt: 'asc' },
-        },
-        orders: { include: { menuItem: true } },
-      },
+      include: RESERVATION_FULL_INCLUDE,
     });
 
     if (!created) {
@@ -364,6 +356,7 @@ export class ReservationsService {
         menuItemId: { in: items.map((i) => i.menuItemId) },
         isActive: true,
         isAvailable: true,
+        menuItem: { isActive: true },
       },
       include: { menuItem: true },
     });
@@ -384,16 +377,23 @@ export class ReservationsService {
   }
 
   async getReservations(query: QueryReservationDto, user?: ICurrentUser) {
+    if (!user || user.role === Role.KITCHEN) {
+      throw new ForbiddenException('Bạn không có quyền truy cập danh sách đặt bàn.');
+    }
+
     const where: Prisma.ReservationWhereInput = {};
 
-    if (user && user.role === Role.USER) {
+    if (user.role === Role.USER) {
       where.userId = user.id;
-    } else if (user && user.role === Role.STAFF) {
-      if (user.branchId) {
-        where.branchId = user.branchId;
+    } else {
+      const scopedBranchId = resolveScopedBranchId(
+        user,
+        query.branchId,
+        'Tài khoản nhân viên chưa được gán chi nhánh làm việc.',
+      );
+      if (scopedBranchId) {
+        where.branchId = scopedBranchId;
       }
-    } else if (query.branchId) {
-      where.branchId = query.branchId;
     }
 
     if (query.status) {
@@ -489,25 +489,7 @@ export class ReservationsService {
       this.prisma.reservation.count({ where }),
     ]);
 
-    const enrichedItems = items.map((r) => {
-      const qrCheckInPayload = JSON.stringify({
-        code: r.reservationCode,
-        branchId: r.branchId,
-        date: r.reservationDate.toISOString().split('T')[0],
-        time: r.reservationTime,
-        phone: r.customerPhone,
-        name: r.customerName,
-      });
-
-      const canCancel =
-        EDITABLE_STATUSES.includes(r.status) && !hasReservationStarted(r.reservationDate, r.reservationTime);
-
-      return {
-        ...r,
-        qrCheckInPayload,
-        canCancel,
-      };
-    });
+    const enrichedItems = items.map((r) => enrichMyReservationItem(r, EDITABLE_STATUSES));
 
     return {
       items: enrichedItems,
@@ -535,9 +517,19 @@ export class ReservationsService {
       throw new NotFoundException('Không tìm thấy thông tin đặt bàn.');
     }
 
-    if (user && user.role === Role.USER && reservation.userId && reservation.userId !== user.id) {
+    if (!user || user.role === Role.KITCHEN) {
       throw new ForbiddenException('Bạn không có quyền truy cập thông tin đặt bàn này.');
     }
+
+    if (user.role === Role.USER && reservation.userId !== user.id) {
+      throw new ForbiddenException('Bạn không có quyền truy cập thông tin đặt bàn này.');
+    }
+
+    assertBranchAccess(
+      user,
+      reservation.branchId,
+      'Bạn chỉ có quyền truy cập thông tin đặt bàn thuộc chi nhánh của mình.',
+    );
 
     return reservation;
   }
@@ -546,12 +538,6 @@ export class ReservationsService {
     const reservation = await this.getReservationById(id, user);
     const isCustomer = user.role === Role.USER;
 
-    if (isCustomer && reservation.userId !== user.id) {
-      throw new ForbiddenException('Bạn không có quyền hủy đơn đặt bàn này.');
-    }
-    if (user.role === Role.STAFF && user.branchId && reservation.branchId !== user.branchId) {
-      throw new ForbiddenException('Bạn chỉ được hủy đơn đặt bàn thuộc chi nhánh của mình.');
-    }
     if (!EDITABLE_STATUSES.includes(reservation.status)) {
       throw new BadRequestException('Chỉ có thể hủy đơn đang chờ xác nhận hoặc đã xác nhận.');
     }
@@ -562,20 +548,33 @@ export class ReservationsService {
     const refundReason =
       reason || (isCustomer ? 'Khách hàng yêu cầu hủy đặt bàn.' : 'Nhà hàng hủy đặt bàn.');
 
-    const updated = await this.prisma.reservation.update({
-      where: { id: reservation.id },
-      data: {
-        status: ReservationStatus.CANCELLED,
-        cancelledReason: refundReason,
-      },
-      include: RESERVATION_LIST_INCLUDE,
-    });
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const claim = await tx.reservation.updateMany({
+        where: { id: reservation.id, status: { in: EDITABLE_STATUSES } },
+        data: {
+          status: ReservationStatus.CANCELLED,
+          cancelledReason: refundReason,
+        },
+      });
+      if (claim.count !== 1) {
+        throw new BadRequestException('Trạng thái đơn đặt bàn đã thay đổi, không thể hủy.');
+      }
 
-    try {
-      await this.paymentsService.markRefunded({ reservationId: reservation.id }, refundReason);
-    } catch (err) {
-      this.logger.error(`[Refund] Hoàn tiền đặt bàn thất bại cho ${reservation.reservationCode}:`, err);
-    }
+      await tx.paymentTransaction.updateMany({
+        where: { reservationId: reservation.id, status: PaymentStatus.PENDING },
+        data: { status: PaymentStatus.EXPIRED },
+      });
+      await this.paymentsService.markRefunded({ reservationId: reservation.id }, refundReason, tx);
+
+      const refreshed = await tx.reservation.findUnique({
+        where: { id: reservation.id },
+        include: RESERVATION_LIST_INCLUDE,
+      });
+      if (!refreshed) {
+        throw new NotFoundException('Không tìm thấy thông tin đặt bàn.');
+      }
+      return refreshed;
+    });
 
     try {
       this.tablesGateway.notifyReservationUpdated(reservation.branchId, updated);
@@ -636,10 +635,6 @@ export class ReservationsService {
   ) {
     const reservation = await this.getReservationById(reservationId, user);
 
-    if (user && user.role === Role.STAFF && user.branchId && reservation.branchId !== user.branchId) {
-      throw new ForbiddenException('Bạn chỉ có quyền cập nhật món ăn của đơn đặt bàn thuộc chi nhánh của mình.');
-    }
-
     if (reservation.status === ReservationStatus.SEATED) {
       throw new BadRequestException(
         'Khách đã nhận bàn, vui lòng gọi thêm món theo đợt tại bàn để chuyển thẳng xuống nhà bếp.',
@@ -655,6 +650,20 @@ export class ReservationsService {
       hasReservationStarted(reservation.reservationDate, reservation.reservationTime)
     ) {
       throw new BadRequestException('Đã qua giờ hẹn đặt bàn, vui lòng liên hệ nhà hàng để hỗ trợ.');
+    }
+
+    const paidDeposit = await this.prisma.paymentTransaction.findFirst({
+      where: {
+        reservationId: reservation.id,
+        purpose: PaymentPurpose.RESERVATION_DEPOSIT,
+        status: PaymentStatus.SUCCESS,
+      },
+      select: { id: true },
+    });
+    if (paidDeposit) {
+      throw new BadRequestException(
+        'Đơn đặt bàn đã thanh toán cọc món trước, không thể thay đổi danh sách món.',
+      );
     }
 
     const lines = await this.resolvePreOrderLines(reservation.branchId, items);
@@ -701,8 +710,15 @@ export class ReservationsService {
   ) {
     const reservation = await this.getReservationById(id, user);
 
-    if (user.role === Role.STAFF && user.branchId && reservation.branchId !== user.branchId) {
-      throw new ForbiddenException('Bạn chỉ có quyền cập nhật đơn đặt bàn thuộc chi nhánh của mình.');
+    if (dto.status !== reservation.status) {
+      const allowedNext = VALID_RESERVATION_TRANSITIONS[reservation.status];
+      if (!allowedNext.includes(dto.status)) {
+        throw new BadRequestException(
+          `Không thể chuyển trạng thái đặt bàn từ ${reservation.status} sang ${dto.status}.`,
+        );
+      }
+    } else if (!ACTIVE_RESERVATION_STATUSES.includes(reservation.status)) {
+      throw new BadRequestException('Đơn đặt bàn đã kết thúc hoặc đang chờ thanh toán, không thể cập nhật.');
     }
 
     const requestedAssignIds =
@@ -712,65 +728,114 @@ export class ReservationsService {
           ? [dto.tableId]
           : null;
 
-    if (requestedAssignIds) {
-      if (requestedAssignIds.length > MAX_RESERVATION_TABLES) {
-        throw new BadRequestException(
-          `Chỉ được gán tối đa ${MAX_RESERVATION_TABLES} bàn cho một đơn đặt bàn.`,
-        );
-      }
-      const validTables = await this.prisma.restaurantTable.findMany({
-        where: { id: { in: requestedAssignIds }, branchId: reservation.branchId, isActive: true },
-        select: { id: true },
-      });
-      if (validTables.length !== requestedAssignIds.length) {
-        throw new BadRequestException('Một hoặc nhiều bàn được chọn không tồn tại hoặc không thuộc chi nhánh này.');
-      }
+    if (requestedAssignIds && requestedAssignIds.length > MAX_RESERVATION_TABLES) {
+      throw new BadRequestException(
+        `Chỉ được gán tối đa ${MAX_RESERVATION_TABLES} bàn cho một đơn đặt bàn.`,
+      );
     }
 
     const targetTableIds = requestedAssignIds ?? getReservationTableIds(reservation);
     const primaryTableId = targetTableIds[0] ?? null;
 
-    const updated = await this.prisma.reservation.update({
-      where: { id: reservation.id },
-      data: {
-        status: dto.status,
-        ...(requestedAssignIds
-          ? {
-              tableId: primaryTableId,
-              reservationTables: {
-                deleteMany: {},
-                create: requestedAssignIds.map((tableId) => ({ tableId })),
+    let updated: Prisma.ReservationGetPayload<{
+      include: typeof RESERVATION_WITH_USER_INCLUDE;
+    }>;
+    try {
+      updated = await this.prisma.$transaction(
+        async (tx) => {
+          if (requestedAssignIds) {
+            const validTables = await tx.restaurantTable.findMany({
+              where: {
+                id: { in: requestedAssignIds },
+                branchId: reservation.branchId,
+                isActive: true,
+                status: { not: RestaurantTableStatus.MAINTENANCE },
               },
+              select: { id: true, tableNumber: true },
+            });
+            if (validTables.length !== requestedAssignIds.length) {
+              throw new BadRequestException(
+                'Một hoặc nhiều bàn được chọn không hợp lệ, đang bảo trì hoặc không thuộc chi nhánh này.',
+              );
             }
-          : {}),
-        ...(dto.status === ReservationStatus.CANCELLED && dto.note
-          ? { cancelledReason: dto.note }
-          : {}),
-      },
-      include: {
-        branch: true,
-        table: true,
-        reservationTables: {
-          include: { table: { include: { tableType: true } } },
-          orderBy: { createdAt: 'asc' },
-        },
-        orders: { include: { menuItem: true } },
-        user: { select: { email: true, fullName: true } },
-      },
-    });
 
-    if (dto.status === ReservationStatus.CANCELLED) {
-      try {
-        await this.paymentsService.markRefunded(
-          { reservationId: reservation.id },
-          dto.note || 'Nhà hàng hủy đặt bàn',
-        );
-      } catch (err) {
-        this.logger.error(`[Refund] Hoàn tiền đặt bàn thất bại cho ${reservation.reservationCode}:`, err);
+            const dateStr = reservation.reservationDate.toISOString().split('T')[0];
+            const activeSlots = await this.availability.getActiveReservations(reservation.branchId, dateStr, tx);
+            const overlapping = this.availability
+              .filterOverlapping(
+                activeSlots,
+                timeStringToMinutes(reservation.reservationTime),
+                reservation.slotDurationMinutes,
+              )
+              .filter((r) => r.id !== reservation.id);
+            for (const table of validTables) {
+              if (overlapping.some((r) => getReservationTableIds(r).includes(table.id))) {
+                throw new BadRequestException(`Bàn ${table.tableNumber} đã có đơn trùng khung giờ này.`);
+              }
+            }
+          }
+
+          const claim = await tx.reservation.updateMany({
+            where: { id: reservation.id, status: reservation.status },
+            data: { status: dto.status },
+          });
+          if (claim.count !== 1) {
+            throw new ConflictException('Trạng thái đơn đặt bàn vừa được cập nhật bởi thao tác khác.');
+          }
+
+          const result = await tx.reservation.update({
+            where: { id: reservation.id },
+            data: {
+              ...(requestedAssignIds
+                ? {
+                    tableId: primaryTableId,
+                    reservationTables: {
+                      deleteMany: {},
+                      create: requestedAssignIds.map((tableId) => ({ tableId })),
+                    },
+                  }
+                : {}),
+              ...(dto.status === ReservationStatus.CANCELLED && dto.note
+                ? { cancelledReason: dto.note }
+                : {}),
+            },
+            include: RESERVATION_WITH_USER_INCLUDE,
+          });
+
+          if (dto.status === ReservationStatus.CANCELLED || dto.status === ReservationStatus.NO_SHOW) {
+            await tx.paymentTransaction.updateMany({
+              where: { reservationId: reservation.id, status: PaymentStatus.PENDING },
+              data: { status: PaymentStatus.EXPIRED },
+            });
+          }
+
+          if (dto.status === ReservationStatus.CANCELLED) {
+            await this.paymentsService.markRefunded(
+              { reservationId: reservation.id },
+              dto.note || 'Nhà hàng hủy đặt bàn',
+              tx,
+            );
+          }
+
+          return result;
+        },
+        {
+          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+          maxWait: 10000,
+          timeout: 15000,
+        },
+      );
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2034') {
+        throw new ConflictException('Dữ liệu bàn đang có thay đổi đồng thời, vui lòng thử lại.');
       }
+      throw err;
     }
 
-    if (dto.status === ReservationStatus.CONFIRMED) {
+    if (
+      dto.status === ReservationStatus.CONFIRMED &&
+      reservation.status !== ReservationStatus.CONFIRMED
+    ) {
       this.notificationsService.onReservationConfirmed(updated).catch((err) => {
         this.logger.error(
           `[Notification] Gửi thông báo xác nhận đặt bàn cho khách thất bại (${updated.reservationCode}):`,
@@ -854,25 +919,26 @@ export class ReservationsService {
       }
     }
 
-    if (dto.status === ReservationStatus.CANCELLED || dto.status === ReservationStatus.NO_SHOW) {
+    if ((dto.status === ReservationStatus.CANCELLED || dto.status === ReservationStatus.NO_SHOW) && targetTableIds.length > 0) {
       try {
         await this.dineInService.closeOrFinalizeReservationInvoices(updated.id, 'CANCELLED');
       } catch (err) {
         this.logger.error(`[DineIn] Không thể hủy hóa đơn cho đơn ${updated.reservationCode}:`, err);
       }
-      for (const tableId of targetTableIds) {
-        try {
-          const currentTable = await this.prisma.restaurantTable.findUnique({ where: { id: tableId } });
-          if (currentTable && currentTable.status === RestaurantTableStatus.OCCUPIED) {
-            await this.tablesService.updateTableStatus(
-              tableId,
-              { status: RestaurantTableStatus.AVAILABLE, note: `Giải phóng bàn sau khi hủy đơn ${reservation.reservationCode}` },
-              user,
-            );
-          }
-        } catch {
-          // Tiếp tục dù lỗi socket
+      try {
+        const occupiedTables = await this.prisma.restaurantTable.findMany({
+          where: { id: { in: targetTableIds }, status: RestaurantTableStatus.OCCUPIED },
+          select: { id: true },
+        });
+        for (const t of occupiedTables) {
+          await this.tablesService.updateTableStatus(
+            t.id,
+            { status: RestaurantTableStatus.AVAILABLE, note: `Giải phóng bàn sau khi hủy đơn ${reservation.reservationCode}` },
+            user,
+          );
         }
+      } catch {
+        // Tiếp tục dù lỗi socket
       }
     }
 
@@ -892,6 +958,12 @@ export class ReservationsService {
     if (!reservation) {
       throw new NotFoundException('Không tìm thấy thông tin đặt bàn với mã này.');
     }
+    if (
+      reservation.status !== ReservationStatus.PENDING &&
+      reservation.status !== ReservationStatus.CONFIRMED
+    ) {
+      throw new BadRequestException('Đơn đặt bàn không ở trạng thái hợp lệ để check-in.');
+    }
     return this.updateReservationStatus(
       reservation.id,
       { status: ReservationStatus.SEATED, note: 'Khách đã quét mã QR check-in tại quầy' },
@@ -903,8 +975,7 @@ export class ReservationsService {
    * Trả về ảnh PNG mã QR Check-in của đơn đặt bàn sau khi kiểm tra chữ ký HMAC hợp lệ.
    */
   async getReservationQrPng(reservationCode: string, sig?: string): Promise<Buffer> {
-    const secret =
-      process.env.JWT_ACCESS_SECRET || process.env.JWT_SECRET || 'foodhub-qr-secret';
+    const secret = this.configService.getOrThrow<string>('JWT_ACCESS_SECRET');
     if (!verifyReservationQrSignature(reservationCode, sig, secret)) {
       throw new ForbiddenException('Chữ ký mã QR không hợp lệ.');
     }

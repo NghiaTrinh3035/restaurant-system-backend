@@ -206,6 +206,10 @@ export class BranchMenuService {
       throw new BadRequestException('Danh sách món ăn không được để trống.');
     }
 
+    if (dto.isAvailable === undefined && dto.isActive === undefined) {
+      throw new BadRequestException('Phải cung cấp ít nhất trạng thái còn hàng hoặc trạng thái phục vụ cần cập nhật.');
+    }
+
     const data: Prisma.BranchMenuItemUpdateManyMutationInput = {};
     if (dto.isAvailable !== undefined) data.isAvailable = dto.isAvailable;
     if (dto.isActive !== undefined) data.isActive = dto.isActive;

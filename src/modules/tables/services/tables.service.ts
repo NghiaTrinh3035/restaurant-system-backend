@@ -3,7 +3,6 @@ import {
   Logger,
   NotFoundException,
   ConflictException,
-  ForbiddenException,
   Inject,
   forwardRef,
   OnModuleInit,
@@ -21,6 +20,11 @@ import {
   timeStringToMinutes,
   toDateOnly,
 } from 'src/modules/reservations/helpers/reservation.helper';
+import {
+  buildNextReservationMap,
+  buildTableTurnoverSummary,
+  mapTablesWithRealtimeMeta,
+} from '../helpers/table-realtime.helper';
 import { CreateRestaurantTableDto } from '../dto/restaurant-table.dto';
 import { CreateTableTypeDto } from '../dto/table-type.dto';
 import { UpdateRestaurantTableDto } from '../dto/update-restaurant-table.dto';
@@ -30,9 +34,13 @@ import { QueryTableTypeDto } from '../dto/query-table-type.dto';
 import { QueryRestaurantTableDto } from '../dto/query-restaurant-table.dto';
 import { UpdateTableStatusDto } from '../dto/update-table-status.dto';
 import { BulkCleanTablesDto } from '../dto/bulk-clean-tables.dto';
-import { PaymentPurpose, PaymentStatus, Prisma, ReservationStatus, RestaurantTableStatus, Role } from '@prisma/client';
+import { ConfigService } from '@nestjs/config';
+import { PaymentPurpose, PaymentStatus, Prisma, ReservationStatus, RestaurantTableStatus } from '@prisma/client';
 import { PaginationMetaDto } from 'src/core/dto/api-response.dto';
+import { assertBranchAccess, resolveScopedBranchId } from 'src/core/common/helpers/branch-access.helper';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
+
+const DEFAULT_TABLE_DIRTY_ALERT_MINUTES = 15;
 
 @Injectable()
 export class TablesService implements OnModuleInit, OnModuleDestroy {
@@ -53,6 +61,7 @@ export class TablesService implements OnModuleInit, OnModuleDestroy {
     private readonly tableLockService: TableLockService,
     @Inject(forwardRef(() => NotificationsService))
     private readonly notificationsService: NotificationsService,
+    private readonly configService: ConfigService,
   ) {}
 
   onModuleInit() {
@@ -189,9 +198,16 @@ export class TablesService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    return this.prisma.restaurantTable.create({
-      data: dto,
-    });
+    try {
+      return await this.prisma.restaurantTable.create({
+        data: dto,
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new ConflictException(`Table number ${dto.tableNumber} already exists in this branch`);
+      }
+      throw error;
+    }
   }
 
   async bulkCreateRestaurantTables(dto: BulkCreateRestaurantTableDto) {
@@ -243,18 +259,26 @@ status: dto.status,
       tableTypeId: dto.tableTypeId,
     }));
 
-    return this.prisma.restaurantTable.createMany({
-      data: tablesToCreate,
-    });
+    try {
+      return await this.prisma.restaurantTable.createMany({
+        data: tablesToCreate,
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new ConflictException('Một hoặc nhiều mã bàn vừa bị trùng trong chi nhánh.');
+      }
+      throw error;
+    }
   }
 
-  async getRestaurantTables(query?: QueryRestaurantTableDto) {
+  async getRestaurantTables(query?: QueryRestaurantTableDto, user?: ICurrentUser) {
     const where: Prisma.RestaurantTableWhereInput = {
       isActive: true,
     };
 
-    if (query?.branchId) {
-      where.branchId = query.branchId;
+    const scopedBranchId = resolveScopedBranchId(user, query?.branchId);
+    if (scopedBranchId) {
+      where.branchId = scopedBranchId;
     }
 
     if (query?.tableTypeId) {
@@ -282,7 +306,7 @@ status: dto.status,
       (!query.page &&
         !query.limit &&
         !query.search &&
-        !query.branchId &&
+        !scopedBranchId &&
         !query.tableTypeId &&
         !query.floor &&
         !query.status)
@@ -295,7 +319,7 @@ status: dto.status,
           branch: { select: { id: true, name: true } },
         },
       });
-      return this.enrichTablesWithRealtimeData(rawTables, query?.branchId);
+      return this.enrichTablesWithRealtimeData(rawTables, scopedBranchId);
     }
 
     const page = query.page || 1;
@@ -316,7 +340,7 @@ status: dto.status,
       this.prisma.restaurantTable.count({ where }),
     ]);
 
-    const enrichedItems = await this.enrichTablesWithRealtimeData(items, query?.branchId);
+    const enrichedItems = await this.enrichTablesWithRealtimeData(items, scopedBranchId);
 
     return {
       items: enrichedItems,
@@ -324,7 +348,8 @@ status: dto.status,
     };
   }
 
-  async getRestaurantTablesByBranch(branchId: string) {
+  async getRestaurantTablesByBranch(branchId: string, user?: ICurrentUser) {
+    assertBranchAccess(user, branchId, 'Bạn không có quyền xem danh sách bàn của chi nhánh này.');
     const tables = await this.prisma.restaurantTable.findMany({
       where: {
         branchId,
@@ -338,7 +363,7 @@ status: dto.status,
     return this.enrichTablesWithRealtimeData(tables, branchId);
   }
 
-  async getRestaurantTableById(id: string) {
+  async getRestaurantTableById(id: string, user?: ICurrentUser) {
     const table = await this.prisma.restaurantTable.findUnique({
       where: { id },
       include: {
@@ -350,6 +375,8 @@ status: dto.status,
     if (!table) {
       throw new NotFoundException('Restaurant table not found');
     }
+
+    assertBranchAccess(user, table.branchId, 'Bạn không có quyền xem thông tin bàn của chi nhánh này.');
 
     return table;
   }
@@ -394,10 +421,19 @@ status: dto.status,
       }
     }
 
-    return this.prisma.restaurantTable.update({
-      where: { id },
-      data: dto,
-    });
+    try {
+      return await this.prisma.restaurantTable.update({
+        where: { id },
+        data: dto,
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new ConflictException(
+          `Table number ${targetTableNumber} already exists in this branch`,
+        );
+      }
+      throw error;
+    }
   }
 
   async deleteRestaurantTable(id: string) {
@@ -412,11 +448,7 @@ status: dto.status,
   async updateTableStatus(id: string, dto: UpdateTableStatusDto, user?: ICurrentUser) {
     const table = await this.getRestaurantTableById(id);
 
-    if (user && user.role === Role.STAFF) {
-      if (user.branchId && user.branchId !== table.branchId) {
-        throw new ForbiddenException('Bạn không có quyền quản lý bàn của chi nhánh này.');
-      }
-    }
+    assertBranchAccess(user, table.branchId, 'Bạn không có quyền quản lý bàn của chi nhánh này.');
 
     const dataToUpdate: Prisma.RestaurantTableUpdateInput = {
       status: dto.status,
@@ -462,11 +494,7 @@ status: dto.status,
   }
 
   async getTableTurnoverStats(branchId: string, user?: ICurrentUser) {
-    if (user && user.role === Role.STAFF) {
-      if (user.branchId && user.branchId !== branchId) {
-        throw new ForbiddenException('Bạn không có quyền truy cập thông tin chi nhánh này.');
-      }
-    }
+    assertBranchAccess(user, branchId, 'Bạn không có quyền truy cập thông tin chi nhánh này.');
 
     // Tự động kiểm tra các bàn quá thời gian dùng bữa để chuyển DIRTY trước khi trả về thống kê
     await this.checkAndAutoExpireSeatedTables().catch((err) => {
@@ -507,105 +535,12 @@ status: dto.status,
       this.tableLockService.getActiveLocks(branchId, now.date),
     ]);
 
-    // Map lượt đặt bàn tiếp theo trong ngày cho từng bàn
-    const nextReservationMap = new Map<
-      string,
-      { reservationTime: string; customerName: string; guestCount: number }
-    >();
-    for (const res of todayReservations) {
-      const resMins = timeStringToMinutes(res.reservationTime);
-      if (resMins < now.minutes) continue;
-      for (const tableId of getReservationTableIds(res)) {
-        if (!nextReservationMap.has(tableId)) {
-          nextReservationMap.set(tableId, {
-            reservationTime: res.reservationTime,
-            customerName: res.customerName,
-            guestCount: res.guestCount,
-          });
-        }
-      }
-    }
-
-    let available = 0;
-    let locked = 0;
-    let occupied = 0;
-    let dirty = 0;
-    let maintenance = 0;
-
-    type TurnoverTable = (typeof tables)[number] & {
-      dirtySince: number | null;
-      lockStatus: {
-        isLocked: boolean;
-        lockedByMe: boolean;
-        expiresIn: number | null;
-      };
-      nextReservation: {
-        reservationTime: string;
-        customerName: string;
-        guestCount: number;
-      } | null;
-      isReserved: boolean;
-    };
-    const floorMap = new Map<number, TurnoverTable[]>();
-
-    for (const t of tables) {
-      const activeLock = locks.find((l) => l.tableId === t.id);
-      if (activeLock) locked++;
-
-      if (t.status === RestaurantTableStatus.AVAILABLE) available++;
-      else if (t.status === RestaurantTableStatus.OCCUPIED) occupied++;
-      else if (t.status === RestaurantTableStatus.DIRTY) dirty++;
-      else if (t.status === RestaurantTableStatus.MAINTENANCE) maintenance++;
-
-      const dirtyTimestampStr = dirtyTimes[t.id];
-      const dirtySince =
-        t.status === RestaurantTableStatus.DIRTY
-          ? dirtyTimestampStr
-            ? Number(dirtyTimestampStr)
-            : Date.now()
-          : null;
-
-      const nextRes = nextReservationMap.get(t.id) || null;
-      const tableWithMeta = {
-        ...t,
-        dirtySince,
-        lockStatus: {
-          isLocked: !!activeLock,
-          lockedByMe: false,
-          expiresIn: activeLock?.ttl || null,
-        },
-        nextReservation: nextRes,
-        isReserved: !!nextRes,
-      };
-
-      const list = floorMap.get(t.floor) || [];
-      list.push(tableWithMeta);
-      floorMap.set(t.floor, list);
-    }
-
-    const totalActive = tables.length;
-    const occupancyRate =
-      totalActive > 0 ? Math.round((occupied / totalActive) * 100) : 0;
-
-    const floors = Array.from(floorMap.entries())
-      .sort(([a], [b]) => a - b)
-      .map(([floor, floorTables]) => ({
-        floor,
-        tables: floorTables,
-      }));
+    const nextReservationMap = buildNextReservationMap(todayReservations, now.minutes, false);
+    const turnover = buildTableTurnoverSummary(tables, locks, dirtyTimes, nextReservationMap);
 
     return {
       branchId,
-      summary: {
-        total: totalActive,
-        available,
-        locked,
-        occupied,
-        dirty,
-        maintenance,
-        occupancyRate,
-      },
-      floors,
+      ...turnover,
     };
   }
 
@@ -656,49 +591,13 @@ status: dto.status,
       Object.entries(dt).forEach(([tId, timeStr]) => dirtyTimesMap.set(tId, timeStr));
     });
 
-    const nextReservationMap = new Map<
-      string,
-      { reservationTime: string; customerName: string; guestCount: number; status: string }
-    >();
-    for (const res of todayReservations) {
-      const resMins = timeStringToMinutes(res.reservationTime);
-      // Đơn đặt trong ngày chưa qua quá 60 phút
-      if (resMins < now.minutes - 60) continue;
-      for (const tableId of getReservationTableIds(res)) {
-        if (!nextReservationMap.has(tableId)) {
-          nextReservationMap.set(tableId, {
-            reservationTime: res.reservationTime,
-            customerName: res.customerName,
-            guestCount: res.guestCount,
-            status: res.status,
-          });
-        }
-      }
-    }
+    const nextReservationMap = buildNextReservationMap(
+      todayReservations,
+      now.minutes - 60,
+      true,
+    );
 
-    return tables.map((t) => {
-      const activeLock = locks.find((l) => l.tableId === t.id);
-      const nextRes = nextReservationMap.get(t.id);
-      const dirtyTimestampStr = dirtyTimesMap.get(t.id);
-      const dirtySince =
-        t.status === RestaurantTableStatus.DIRTY
-          ? dirtyTimestampStr
-            ? Number(dirtyTimestampStr)
-            : Date.now()
-          : null;
-
-      return {
-        ...t,
-        dirtySince,
-        lockStatus: {
-          isLocked: !!activeLock,
-          lockedByMe: false,
-          expiresIn: activeLock?.ttl || null,
-        },
-        nextReservation: nextRes || null,
-        isReserved: !!nextRes,
-      };
-    });
+    return mapTablesWithRealtimeMeta(tables, locks, dirtyTimesMap, nextReservationMap);
   }
 
   /**
@@ -908,7 +807,11 @@ status: dto.status,
    * Cảnh báo cho Staff khi bàn ở trạng thái DIRTY (Cần dọn dẹp) quá lâu (mặc định 15 phút).
    */
   async checkDirtyTableOverdues(): Promise<void> {
-    const thresholdMinutes = Number(process.env.TABLE_DIRTY_ALERT_MINUTES) || 15;
+    const configuredMinutes = this.configService.get<number>('TABLE_DIRTY_ALERT_MINUTES');
+    const thresholdMinutes =
+      configuredMinutes !== undefined && Number.isFinite(configuredMinutes) && configuredMinutes > 0
+        ? configuredMinutes
+        : DEFAULT_TABLE_DIRTY_ALERT_MINUTES;
     const thresholdMs = thresholdMinutes * 60 * 1000;
     const nowMs = Date.now();
 
@@ -960,11 +863,7 @@ status: dto.status,
     dto: BulkCleanTablesDto,
     user?: ICurrentUser,
   ) {
-    if (user && user.role === Role.STAFF) {
-      if (user.branchId && user.branchId !== branchId) {
-        throw new ForbiddenException('Bạn không có quyền quản lý bàn của chi nhánh này.');
-      }
-    }
+    assertBranchAccess(user, branchId, 'Bạn không có quyền quản lý bàn của chi nhánh này.');
 
     const where: Prisma.RestaurantTableWhereInput = {
       branchId,

@@ -5,10 +5,12 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  ParseUUIDPipe,
   Post,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { DineInService } from '../services/dine-in.service';
 import { CreateOrderBatchDto } from '../dtos/create-order-batch.dto';
 import { CheckoutInvoiceDto } from '../dtos/checkout-invoice.dto';
@@ -32,17 +34,18 @@ export class DineInController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Khách hoặc phục vụ quét QR tại bàn: Lấy thông tin bàn, phiên ăn và thực đơn chi nhánh' })
   @ResponseMessage('Lấy thông tin phiên bàn ăn thành công.')
-  async getTableSession(@Param('tableId') tableId: string) {
+  async getTableSession(@Param('tableId', ParseUUIDPipe) tableId: string) {
     return this.dineInService.getTableSession(tableId);
   }
 
   @Post('tables/:tableId/open')
   @Public()
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Mở phiên ăn mới (Invoice) cho bàn ăn' })
   @ResponseMessage('Mở phiên ăn tại bàn thành công.')
   async openTableSession(
-    @Param('tableId') tableId: string,
+    @Param('tableId', ParseUUIDPipe) tableId: string,
     @Body() dto: OpenTableSessionDto,
     @CurrentUser() user?: ICurrentUser,
   ) {
@@ -51,11 +54,12 @@ export class DineInController {
 
   @Post('tables/:tableId/orders')
   @Public()
+  @Throttle({ default: { limit: 20, ttl: 60000 } })
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Gửi một đợt gọi món mới vào bàn ăn (chuyển thẳng xuống Bếp)' })
   @ResponseMessage('Gửi đợt gọi món vào bàn thành công.')
   async createOrderBatch(
-    @Param('tableId') tableId: string,
+    @Param('tableId', ParseUUIDPipe) tableId: string,
     @Body() dto: CreateOrderBatchDto,
     @CurrentUser() user?: ICurrentUser,
   ) {
@@ -64,10 +68,11 @@ export class DineInController {
 
   @Post('tables/:tableId/request-payment')
   @Public()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Khách tại bàn nhấn nút Yêu cầu thanh toán (báo phục vụ)' })
   @ResponseMessage('Đã gửi yêu cầu thanh toán tới nhân viên phục vụ.')
-  async requestPayment(@Param('tableId') tableId: string) {
+  async requestPayment(@Param('tableId', ParseUUIDPipe) tableId: string) {
     return this.dineInService.requestPayment(tableId);
   }
 
@@ -79,7 +84,7 @@ export class DineInController {
   @ApiOperation({ summary: 'Nhân viên/Thu ngân xác nhận thanh toán hóa đơn bàn ăn và giải phóng bàn sang chờ dọn' })
   @ResponseMessage('Thanh toán hóa đơn bàn ăn thành công.')
   async checkoutInvoice(
-    @Param('invoiceId') invoiceId: string,
+    @Param('invoiceId', ParseUUIDPipe) invoiceId: string,
     @Body() dto: CheckoutInvoiceDto,
     @CurrentUser() user: ICurrentUser,
   ) {
@@ -87,12 +92,16 @@ export class DineInController {
   }
 
   @Get('invoices/:invoiceId')
-  @Public()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.STAFF, Role.ADMIN)
+  @ApiBearerAuth()
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Xem chi tiết hóa đơn bàn ăn' })
+  @ApiOperation({ summary: 'Xem chi tiết hóa đơn bàn ăn (Nhân viên/Quản trị)' })
   @ResponseMessage('Lấy chi tiết hóa đơn thành công.')
-  async getInvoiceById(@Param('invoiceId') invoiceId: string) {
-    return this.dineInService.getInvoiceById(invoiceId);
+  async getInvoiceById(
+    @Param('invoiceId', ParseUUIDPipe) invoiceId: string,
+    @CurrentUser() user: ICurrentUser,
+  ) {
+    return this.dineInService.getInvoiceById(invoiceId, user);
   }
 }
-

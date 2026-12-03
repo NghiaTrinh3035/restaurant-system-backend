@@ -143,6 +143,7 @@ export class MailService {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15000),
       });
 
       if (!response.ok) {
@@ -190,9 +191,17 @@ export class MailService {
     to: string,
     data: ReservationConfirmedEmailData,
   ): Promise<void> {
+    const qrSecret = this.configService.getOrThrow<string>('JWT_ACCESS_SECRET');
+    const backendPublicUrl = this.configService.getOrThrow<string>('BACKEND_PUBLIC_URL');
+    const paymentCallbackBaseUrl = this.configService.getOrThrow<string>('PAYMENT_CALLBACK_BASE_URL');
     const qrImageUrl =
       data.qrImageUrl ||
-      buildReservationQrImageUrl({ reservationCode: data.reservationCode });
+      buildReservationQrImageUrl({
+        reservationCode: data.reservationCode,
+        secret: qrSecret,
+        backendPublicUrl,
+        paymentCallbackBaseUrl,
+      });
     const enrichedData: ReservationConfirmedEmailData = {
       ...data,
       qrImageUrl,
@@ -233,9 +242,17 @@ export class MailService {
     to: string,
     data: ReservationReminderEmailData,
   ): Promise<void> {
+    const qrSecret = this.configService.getOrThrow<string>('JWT_ACCESS_SECRET');
+    const backendPublicUrl = this.configService.getOrThrow<string>('BACKEND_PUBLIC_URL');
+    const paymentCallbackBaseUrl = this.configService.getOrThrow<string>('PAYMENT_CALLBACK_BASE_URL');
     const qrImageUrl =
       data.qrImageUrl ||
-      buildReservationQrImageUrl({ reservationCode: data.reservationCode });
+      buildReservationQrImageUrl({
+        reservationCode: data.reservationCode,
+        secret: qrSecret,
+        backendPublicUrl,
+        paymentCallbackBaseUrl,
+      });
     const appPublicUrl =
       data.appPublicUrl ?? this.configService.get<string>('APP_PUBLIC_URL') ?? null;
     const enrichedData: ReservationReminderEmailData = {

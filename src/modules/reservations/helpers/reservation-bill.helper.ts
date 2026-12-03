@@ -7,7 +7,55 @@ import {
   Prisma,
   ReservationStatus,
 } from '@prisma/client';
+import { hasReservationStarted } from './reservation.helper';
 import { buildReservationQrImageUrl } from './reservation-qr.helper';
+
+export const RESERVATION_FULL_INCLUDE = {
+  branch: true,
+  tableType: true,
+  table: true,
+  reservationTables: {
+    include: { table: { include: { tableType: true } } },
+    orderBy: { createdAt: 'asc' as const },
+  },
+  orders: { include: { menuItem: true } },
+} satisfies Prisma.ReservationInclude;
+
+export const RESERVATION_WITH_USER_INCLUDE = {
+  ...RESERVATION_FULL_INCLUDE,
+  user: { select: { email: true, fullName: true } },
+} satisfies Prisma.ReservationInclude;
+
+export function enrichMyReservationItem<
+  T extends {
+    reservationCode: string;
+    branchId: string;
+    reservationDate: Date;
+    reservationTime: string;
+    customerPhone: string;
+    customerName: string;
+    status: ReservationStatus;
+  },
+>(r: T, editableStatuses: ReservationStatus[]) {
+  const qrCheckInPayload = JSON.stringify({
+    code: r.reservationCode,
+    branchId: r.branchId,
+    date: r.reservationDate.toISOString().split('T')[0],
+    time: r.reservationTime,
+    phone: r.customerPhone,
+    name: r.customerName,
+  });
+
+  const canCancel =
+    editableStatuses.includes(r.status) &&
+    !hasReservationStarted(r.reservationDate, r.reservationTime);
+
+  return {
+    ...r,
+    qrCheckInPayload,
+    canCancel,
+  };
+}
 
 export const RESERVATION_PAYMENT_SUMMARY_SELECT = {
   id: true,
@@ -261,30 +309,37 @@ export function formatReservationTableNames(reservation: {
   return { tableName: null, floor: null };
 }
 
-export function buildReservationConfirmedMailPayload(reservation: {
-  branchId?: string | null;
-  customerName: string;
-  reservationCode: string;
-  reservationDate: Date | string;
-  reservationTime: string;
-  guestCount: number;
-  specialNotes?: string | null;
-  qrImageUrl?: string | null;
-  branch?: {
-    id?: string | null;
-    name?: string | null;
-    address?: string | null;
-    streetAddress?: string | null;
-    phone?: string | null;
-  } | null;
-  table?: { tableNumber: string; floor: number } | null;
-  reservationTables?: Array<{ table?: { tableNumber: string; floor: number } | null }>;
-  orders?: Array<{
-    quantity: number;
-    unitPrice: unknown;
-    menuItem?: { name?: string | null } | null;
-  }>;
-}) {
+export function buildReservationConfirmedMailPayload(
+  reservation: {
+    branchId?: string | null;
+    customerName: string;
+    reservationCode: string;
+    reservationDate: Date | string;
+    reservationTime: string;
+    guestCount: number;
+    specialNotes?: string | null;
+    qrImageUrl?: string | null;
+    branch?: {
+      id?: string | null;
+      name?: string | null;
+      address?: string | null;
+      streetAddress?: string | null;
+      phone?: string | null;
+    } | null;
+    table?: { tableNumber: string; floor: number } | null;
+    reservationTables?: Array<{ table?: { tableNumber: string; floor: number } | null }>;
+    orders?: Array<{
+      quantity: number;
+      unitPrice: unknown;
+      menuItem?: { name?: string | null } | null;
+    }>;
+  },
+  qrConfig?: {
+    secret: string;
+    backendPublicUrl?: string;
+    paymentCallbackBaseUrl?: string;
+  },
+) {
   const dateStr =
     reservation.reservationDate instanceof Date
       ? reservation.reservationDate.toISOString().slice(0, 10)
@@ -293,7 +348,14 @@ export function buildReservationConfirmedMailPayload(reservation: {
   const qrImageUrl =
     reservation.qrImageUrl !== undefined
       ? reservation.qrImageUrl
-      : buildReservationQrImageUrl({ reservationCode: reservation.reservationCode });
+      : qrConfig?.secret
+        ? buildReservationQrImageUrl({
+            reservationCode: reservation.reservationCode,
+            secret: qrConfig.secret,
+            backendPublicUrl: qrConfig.backendPublicUrl,
+            paymentCallbackBaseUrl: qrConfig.paymentCallbackBaseUrl,
+          })
+        : null;
 
   return {
     customerName: reservation.customerName,

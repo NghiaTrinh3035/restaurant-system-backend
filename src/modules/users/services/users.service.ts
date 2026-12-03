@@ -7,15 +7,29 @@ import { QueryStaffDto } from '../dto/query-staff.dto';
 import { ResetStaffPasswordDto } from '../dto/reset-staff-password.dto';
 import { CustomException } from 'src/core/exceptions/custom.exception';
 import { NotificationsService } from 'src/modules/notifications/services/notifications.service';
+import { AuthJwtService } from 'src/core/security/jwt/auth-jwt.service';
 import { Prisma, Role } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
+
+const STAFF_BRANCH_SELECT = {
+  id: true,
+  name: true,
+  address: true,
+  status: true,
+} as const;
+
+type StaffWithBranch = Prisma.UserGetPayload<{
+  include: { branch: { select: typeof STAFF_BRANCH_SELECT } };
+  omit: { passwordHash: true };
+}>;
 
 @Injectable()
 export class UsersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly notificationsService: NotificationsService,
-  ) { }
+    private readonly authJwtService: AuthJwtService,
+  ) {}
 
   async me(userId: string) {
     const user = await this.prisma.user.findUnique({
@@ -189,31 +203,34 @@ export class UsersService {
     const passwordHash = await bcrypt.hash(data.password, salt);
 
     // 4. Tạo User role STAFF
-    const createdStaff = await this.prisma.user.create({
-      data: {
-        fullName: data.fullName.trim(),
-        email: normalizedEmail,
-        passwordHash,
-        phone: data.phone ? data.phone.trim() : null,
-        gender: data.gender ? data.gender : null,
-        branchId: data.branchId,
-        role: Role.STAFF,
-        isActive: true,
-      },
-      include: {
-        branch: {
-          select: {
-            id: true,
-            name: true,
-            address: true,
-            status: true,
+    let createdStaff: StaffWithBranch;
+    try {
+      createdStaff = await this.prisma.user.create({
+        data: {
+          fullName: data.fullName.trim(),
+          email: normalizedEmail,
+          passwordHash,
+          phone: data.phone ? data.phone.trim() : null,
+          gender: data.gender ? data.gender : null,
+          branchId: data.branchId,
+          role: Role.STAFF,
+          isActive: true,
+        },
+        include: {
+          branch: {
+            select: STAFF_BRANCH_SELECT,
           },
         },
-      },
-      omit: {
-        passwordHash: true,
-      },
-    });
+        omit: {
+          passwordHash: true,
+        },
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new CustomException(HttpStatus.CONFLICT, 'EMAIL_EXISTS', 'Email này đã được sử dụng trong hệ thống');
+      }
+      throw error;
+    }
 
     this.notificationsService
       .onStaffCreated({
@@ -245,29 +262,46 @@ export class UsersService {
       }
     }
 
-    const updatedStaff = await this.prisma.user.update({
-      where: { id },
-      data: {
-        ...(data.fullName !== undefined && { fullName: data.fullName.trim() }),
-        ...(data.phone !== undefined && { phone: data.phone ? data.phone.trim() : null }),
-        ...(data.gender !== undefined && { gender: data.gender }),
-        ...(data.branchId !== undefined && { branchId: data.branchId }),
-        ...(data.isActive !== undefined && { isActive: data.isActive }),
-      },
-      include: {
-        branch: {
-          select: {
-            id: true,
-            name: true,
-            address: true,
-            status: true,
+    let updatedStaff: StaffWithBranch;
+    try {
+      updatedStaff = await this.prisma.$transaction(async (tx) => {
+        const staffRecord = await tx.user.update({
+          where: { id },
+          data: {
+            ...(data.fullName !== undefined && { fullName: data.fullName.trim() }),
+            ...(data.phone !== undefined && { phone: data.phone ? data.phone.trim() : null }),
+            ...(data.gender !== undefined && { gender: data.gender }),
+            ...(data.branchId !== undefined && { branchId: data.branchId }),
+            ...(data.isActive !== undefined && { isActive: data.isActive }),
           },
-        },
-      },
-      omit: {
-        passwordHash: true,
-      },
-    });
+          include: {
+            branch: {
+              select: STAFF_BRANCH_SELECT,
+            },
+          },
+          omit: {
+            passwordHash: true,
+          },
+        });
+
+        if (data.isActive === false) {
+          await tx.refreshToken.deleteMany({
+            where: { userId: id },
+          });
+        }
+
+        return staffRecord;
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new CustomException(HttpStatus.CONFLICT, 'DUPLICATE_VALUE', 'Thông tin nhân viên bị trùng lặp trong hệ thống');
+      }
+      throw error;
+    }
+
+    if (data.isActive === false) {
+      await this.authJwtService.revokeUserAccessTokensFromNow(id);
+    }
 
     if (
       data.branchId &&
@@ -295,29 +329,36 @@ export class UsersService {
     const staff = await this.getStaffById(id);
     const newStatus = !staff.isActive;
 
-    const updated = await this.prisma.user.update({
-      where: { id },
-      data: { isActive: newStatus },
-      include: {
-        branch: {
-          select: {
-            id: true,
-            name: true,
-            address: true,
-            status: true,
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const staffRecord = await tx.user.update({
+        where: { id },
+        data: { isActive: newStatus },
+        include: {
+          branch: {
+            select: {
+              id: true,
+              name: true,
+              address: true,
+              status: true,
+            },
           },
         },
-      },
-      omit: {
-        passwordHash: true,
-      },
+        omit: {
+          passwordHash: true,
+        },
+      });
+
+      if (!newStatus) {
+        await tx.refreshToken.deleteMany({
+          where: { userId: id },
+        });
+      }
+
+      return staffRecord;
     });
 
-    // Nếu khóa tài khoản, thu hồi toàn bộ session đăng nhập
     if (!newStatus) {
-      await this.prisma.refreshToken.deleteMany({
-        where: { userId: id },
-      });
+      await this.authJwtService.revokeUserAccessTokensFromNow(id);
     }
 
     this.notificationsService
@@ -341,16 +382,18 @@ export class UsersService {
     const salt = await bcrypt.genSalt(10);
     const passwordHash = await bcrypt.hash(data.newPassword, salt);
 
-    await this.prisma.user.update({
-      where: { id },
-      data: { passwordHash },
+    await this.prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id },
+        data: { passwordHash },
+      });
+
+      await tx.refreshToken.deleteMany({
+        where: { userId: id },
+      });
     });
 
-    // Thu hồi toàn bộ refresh token cũ để nhân viên đăng nhập lại bằng mật khẩu mới
-    await this.prisma.refreshToken.deleteMany({
-      where: { userId: id },
-    });
-
+    await this.authJwtService.revokeUserAccessTokensFromNow(id);
     this.notificationsService.onStaffPasswordReset(id).catch(() => {});
 
     return { success: true, message: 'Đặt lại mật khẩu cho nhân viên thành công' };

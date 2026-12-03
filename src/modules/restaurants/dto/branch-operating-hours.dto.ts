@@ -1,4 +1,6 @@
 import {
+  ArrayMaxSize,
+  IsArray,
   IsBoolean,
   IsInt,
   IsNotEmpty,
@@ -8,7 +10,6 @@ import {
   Max,
   Min,
   ValidateNested,
-  IsArray,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
@@ -71,6 +72,7 @@ export class UpdateBranchOperatingHoursDto {
   })
   @IsOptional()
   @IsArray()
+  @ArrayMaxSize(7, { message: 'Danh sách giờ hoạt động tối đa 7 ngày trong tuần.' })
   @ValidateNested({ each: true })
   @Type(() => DailyOperatingHourDto)
   dailyHours?: DailyOperatingHourDto[];

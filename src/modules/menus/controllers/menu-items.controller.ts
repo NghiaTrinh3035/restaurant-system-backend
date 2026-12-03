@@ -5,12 +5,15 @@ import {
   Body,
   Patch,
   Param,
+  ParseUUIDPipe,
   Delete,
   Query,
   UseGuards,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
+import { CurrentUser } from '../../../core/common/decorators/current-user.decorator';
+import type { ICurrentUser } from '../../../core/common/interfaces/current-user.interface';
 import { MenuItemsService } from '../services/menu-items.service';
 import { CreateMenuItemDto } from '../dto/create-menu-item.dto';
 import { UpdateMenuItemDto } from '../dto/update-menu-item.dto';
@@ -33,8 +36,8 @@ export class MenuItemsController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Lấy danh sách món ăn (có hỗ trợ filter và search)' })
   @ResponseMessage('Lấy danh sách món ăn thành công.')
-  findAll(@Query() query: QueryMenuItemsDto) {
-    return this.menuItemsService.findAll(query);
+  findAll(@Query() query: QueryMenuItemsDto, @CurrentUser() user?: ICurrentUser) {
+    return this.menuItemsService.findAll(query, user);
   }
 
   // PUBLIC
@@ -43,8 +46,8 @@ export class MenuItemsController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Lấy chi tiết một món ăn' })
   @ResponseMessage('Lấy chi tiết món ăn thành công.')
-  findOne(@Param('id') id: string) {
-    return this.menuItemsService.findOne(id);
+  findOne(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user?: ICurrentUser) {
+    return this.menuItemsService.findOne(id, user);
   }
 
   // ADMIN ONLY
@@ -67,7 +70,10 @@ export class MenuItemsController {
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Cập nhật món ăn / đổi trạng thái (Chỉ Admin)' })
   @ResponseMessage('Cập nhật món ăn thành công.')
-  update(@Param('id') id: string, @Body() updateMenuItemDto: UpdateMenuItemDto) {
+  update(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() updateMenuItemDto: UpdateMenuItemDto,
+  ) {
     return this.menuItemsService.update(id, updateMenuItemDto);
   }
 
@@ -79,7 +85,7 @@ export class MenuItemsController {
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Ẩn món ăn (Chỉ Admin)' })
   @ResponseMessage('Ẩn món ăn thành công.')
-  remove(@Param('id') id: string) {
+  remove(@Param('id', ParseUUIDPipe) id: string) {
     return this.menuItemsService.remove(id);
   }
 }

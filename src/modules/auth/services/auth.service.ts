@@ -1,14 +1,14 @@
 import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
-import ms from 'ms';
+import ms, { StringValue } from 'ms';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { RegisterDto } from '../dtos/register.dto';
 import { RequestRegisterOtpDto } from '../dtos/request-register-otp.dto';
 import { ResendOtpDto } from '../dtos/resend-otp.dto';
 import { ForgotPasswordDto } from '../dtos/forgot-password.dto';
 import { ResetPasswordDto } from '../dtos/reset-password.dto';
-import { AuthProvider, Role } from '@prisma/client';
+import { AuthProvider, Prisma, Role } from '@prisma/client';
 import { LoginDto } from '../dtos/login.dto';
 import { PasswordService } from 'src/core/security/password/password.service';
 import { AuthJwtService } from 'src/core/security/jwt/auth-jwt.service';
@@ -64,7 +64,12 @@ export class AuthService {
     const email = dto.email.trim().toLowerCase();
     const existingUser = await this.prisma.user.findUnique({
       where: { email },
+      select: { id: true, isActive: true },
     });
+
+    if (existingUser && !existingUser.isActive) {
+      throw new UnauthorizedException('Tài khoản của bạn đã bị khóa hoặc ngừng hoạt động.');
+    }
 
     // Nếu user đã tồn tại -> Đây là luồng Forgot Password. Nếu chưa -> Luồng Register.
     const type = existingUser ? OtpType.FORGOT_PASSWORD : OtpType.REGISTER;
@@ -103,29 +108,56 @@ export class AuthService {
     // 4. Hash password
     const hashedPassword = await this.passwordService.hashPassword(dto.password);
 
-    // 5. Tạo User
-    const newUser = await this.prisma.user.create({
-      data: {
-        email,
-        fullName: dto.fullName,
-        phone: dto.phone,
-        passwordHash: hashedPassword,
-        provider: AuthProvider.LOCAL,
-        role: Role.USER,
-        isActive: true,
-      },
-    });
+    // 5. Tạo User và lưu Refresh Token trong cùng transaction
+    const refreshTime = this.configService.getOrThrow<string>('JWT_REFRESH_EXPIRES_IN');
+    const refreshExpiresAt = new Date(Date.now() + ms(refreshTime as StringValue));
 
-    // 6. Generate tokens
-    const payload = {
-      sub: newUser.id.toString(),
-      email: newUser.email,
-      role: newUser.role,
+    let createdResult: {
+      newUser: Awaited<ReturnType<PrismaService['user']['create']>>;
+      accessToken: string;
+      refreshToken: string;
     };
-    const accessToken = this.jwtService.generateAccessToken(payload);
-    const refreshToken = this.jwtService.generateRefreshToken(payload);
 
-    await this.saveRefreshToken(newUser.id.toString(), refreshToken);
+    try {
+      createdResult = await this.prisma.$transaction(async (tx) => {
+        const createdUser = await tx.user.create({
+          data: {
+            email,
+            fullName: dto.fullName,
+            phone: dto.phone,
+            passwordHash: hashedPassword,
+            provider: AuthProvider.LOCAL,
+            role: Role.USER,
+            isActive: true,
+          },
+        });
+
+        const payload = {
+          sub: createdUser.id.toString(),
+          email: createdUser.email,
+          role: createdUser.role,
+        };
+        const accessToken = this.jwtService.generateAccessToken(payload);
+        const refreshToken = this.jwtService.generateRefreshToken(payload);
+
+        await tx.refreshToken.create({
+          data: {
+            userId: createdUser.id.toString(),
+            tokenHash: this.hashToken(refreshToken),
+            expiresAt: refreshExpiresAt,
+          },
+        });
+
+        return { newUser: createdUser, accessToken, refreshToken };
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+        throw new EmailAlreadyExistsException();
+      }
+      throw error;
+    }
+
+    const { newUser, accessToken, refreshToken } = createdResult;
 
     try {
       await this.notificationsService.onUserRegistered({
@@ -136,12 +168,10 @@ export class AuthService {
       // Bỏ qua lỗi thông báo
     }
 
-    const { passwordHash, ...safeUser } = newUser;
-
     return {
       accessToken,
       refreshToken,
-      user: safeUser,
+      user: this.sanitizeUser(newUser),
     };
   }
 
@@ -203,12 +233,10 @@ export class AuthService {
       // Bỏ qua lỗi thông báo
     }
 
-    const { passwordHash, ...safeUser } = user;
-
     return {
       accessToken,
       refreshToken,
-      user: safeUser,
+      user: this.sanitizeUser(user),
     };
   }
 
@@ -242,20 +270,26 @@ export class AuthService {
 
     const hashedPassword = await this.passwordService.hashPassword(dto.newPassword);
 
-    await this.prisma.user.update({
-      where: { email },
-      data: { passwordHash: hashedPassword },
+    const updatedUser = await this.prisma.$transaction(async (tx) => {
+      const user = await tx.user.update({
+        where: { email },
+        data: { passwordHash: hashedPassword },
+        select: { id: true },
+      });
+
+      await tx.refreshToken.updateMany({
+        where: { userId: user.id },
+        data: { revoked: true },
+      });
+
+      return user;
     });
 
-    // Thu hồi tất cả các token cũ
-    const user = await this.prisma.user.findUnique({ where: { email } });
-    if (user) {
-      await this.revokeAllUserTokens(user.id.toString());
-      try {
-        await this.notificationsService.onPasswordChanged(user.id);
-      } catch {
-        // Bỏ qua lỗi thông báo
-      }
+    await this.jwtService.revokeUserAccessTokensFromNow(updatedUser.id);
+    try {
+      await this.notificationsService.onPasswordChanged(updatedUser.id);
+    } catch {
+      // Bỏ qua lỗi thông báo
     }
 
     return new ApiResponseDto(true, 'Đặt lại mật khẩu thành công.', null);
@@ -264,7 +298,17 @@ export class AuthService {
   /**
    * Login với Google OAuth
    */
-  async googleLogin(req: any): Promise<IAuthResult> {
+  async googleLogin(req: {
+    ip?: string;
+    headers?: Record<string, unknown>;
+    user?: {
+      id?: string | number;
+      email?: string;
+      firstName?: string;
+      lastName?: string;
+      picture?: string;
+    };
+  }): Promise<IAuthResult> {
     if (!req.user) {
       throw new InvalidCredentialsException();
     }
@@ -319,13 +363,7 @@ export class AuthService {
     await this.saveRefreshToken(user.id.toString(), refreshToken);
 
     try {
-      const forwardedFor = req?.headers?.['x-forwarded-for'];
-      const clientIp =
-        typeof forwardedFor === 'string'
-          ? forwardedFor.split(',')[0].trim()
-          : Array.isArray(forwardedFor)
-            ? forwardedFor[0]
-            : req?.ip;
+      const clientIp = req?.ip;
       const userAgent =
         typeof req?.headers?.['user-agent'] === 'string' ? req.headers['user-agent'] : undefined;
 
@@ -339,13 +377,17 @@ export class AuthService {
       // Bỏ qua lỗi thông báo
     }
 
-    const { passwordHash, ...safeUser } = user;
-
     return {
       accessToken,
       refreshToken,
-      user: safeUser,
+      user: this.sanitizeUser(user),
     };
+  }
+
+  private sanitizeUser<T extends { passwordHash?: unknown }>(user: T): Omit<T, 'passwordHash'> {
+    const clean = { ...user };
+    delete clean.passwordHash;
+    return clean;
   }
 
   private hashToken(token: string): string {
@@ -354,7 +396,7 @@ export class AuthService {
 
   private async saveRefreshToken(userId: string, token: string): Promise<void> {
     const refreshTime = this.configService.getOrThrow<string>('JWT_REFRESH_EXPIRES_IN');
-    const expiresAt = new Date(Date.now() + ms(refreshTime as any));
+    const expiresAt = new Date(Date.now() + ms(refreshTime as StringValue));
 
     await this.prisma.refreshToken.create({
       data: {
@@ -373,63 +415,101 @@ export class AuthService {
     try {
       const payload = this.jwtService.verifyRefreshToken(refreshToken);
       const tokenHash = this.hashToken(refreshToken);
+      const refreshTime = this.configService.getOrThrow<string>('JWT_REFRESH_EXPIRES_IN');
+      const expiresAt = new Date(Date.now() + ms(refreshTime as StringValue));
 
-      const storedToken = await this.prisma.refreshToken.findFirst({
-        where: {
-          userId: payload.sub,
-          tokenHash,
-        },
+      let detectedReuse = false;
+      const rotationResult = await this.prisma.$transaction(async (tx) => {
+        const storedToken = await tx.refreshToken.findFirst({
+          where: {
+            userId: payload.sub,
+            tokenHash,
+          },
+        });
+
+        if (!storedToken) {
+          throw new UnauthorizedException('Invalid refresh token');
+        }
+
+        if (storedToken.revoked) {
+          detectedReuse = true;
+          throw new UnauthorizedException('Refresh token has been revoked. All sessions terminated.');
+        }
+
+        if (storedToken.expiresAt < new Date()) {
+          throw new UnauthorizedException('Refresh token expired');
+        }
+
+        const claimed = await tx.refreshToken.updateMany({
+          where: { id: storedToken.id, revoked: false },
+          data: { revoked: true },
+        });
+
+        if (claimed.count === 0) {
+          detectedReuse = true;
+          throw new UnauthorizedException('Refresh token has been revoked. All sessions terminated.');
+        }
+
+        const user = await tx.user.findUnique({ where: { id: payload.sub } });
+        if (!user || !user.isActive) {
+          throw new UnauthorizedException('User is not active or not found');
+        }
+
+        const newPayload = {
+          sub: user.id.toString(),
+          email: user.email,
+          role: user.role,
+        };
+
+        const newAccessToken = this.jwtService.generateAccessToken(newPayload);
+        const newRefreshToken = this.jwtService.generateRefreshToken(newPayload);
+
+        await tx.refreshToken.create({
+          data: {
+            userId: user.id.toString(),
+            tokenHash: this.hashToken(newRefreshToken),
+            expiresAt,
+          },
+        });
+
+        return {
+          accessToken: newAccessToken,
+          refreshToken: newRefreshToken,
+          user: this.sanitizeUser(user),
+        };
       });
 
-      if (!storedToken) {
-        throw new UnauthorizedException('Invalid refresh token');
-      }
-
-      if (storedToken.revoked) {
-        // Phát hiện token đã bị thu hồi mà còn dùng lại -> Rủi ro, thu hồi tất cả
+      if (detectedReuse) {
         await this.revokeAllUserTokens(payload.sub);
+        await this.jwtService.revokeUserAccessTokensFromNow(payload.sub);
         this.notificationsService.onSessionsRevoked(payload.sub).catch(() => {});
-        throw new UnauthorizedException('Refresh token has been revoked. All sessions terminated.');
       }
 
-      if (storedToken.expiresAt < new Date()) {
-        throw new UnauthorizedException('Refresh token expired');
-      }
-
-      // Xoay vòng (Rotate): Đánh dấu token cũ là revoked
-      await this.prisma.refreshToken.update({
-        where: { id: storedToken.id },
-        data: { revoked: true },
-      });
-
-      const user = await this.prisma.user.findUnique({ where: { id: payload.sub } });
-      if (!user || !user.isActive) {
-        throw new UnauthorizedException('User is not active or not found');
-      }
-
-      const newPayload = {
-        sub: user.id.toString(),
-        email: user.email,
-        role: user.role,
-      };
-
-      const newAccessToken = this.jwtService.generateAccessToken(newPayload);
-      const newRefreshToken = this.jwtService.generateRefreshToken(newPayload);
-
-      await this.saveRefreshToken(user.id.toString(), newRefreshToken);
-
-      const { passwordHash, ...safeUser } = user;
-
-      return {
-        accessToken: newAccessToken,
-        refreshToken: newRefreshToken,
-        user: safeUser,
-      };
+      return rotationResult;
     } catch (e) {
       if (e instanceof UnauthorizedException) {
+        if (e.message.includes('All sessions terminated')) {
+          try {
+            const payload = this.jwtService.verifyRefreshToken(refreshToken);
+            await this.revokeAllUserTokens(payload.sub);
+            await this.jwtService.revokeUserAccessTokensFromNow(payload.sub);
+            this.notificationsService.onSessionsRevoked(payload.sub).catch(() => {});
+          } catch {
+            // Bỏ qua nếu không verify được payload
+          }
+        }
         throw e;
       }
       throw new UnauthorizedException('Invalid or expired refresh token');
+    }
+  }
+
+  async logout(refreshToken?: string, accessToken?: string): Promise<void> {
+    if (refreshToken) {
+      await this.revokeToken(refreshToken);
+    }
+    if (accessToken) {
+      await this.jwtService.blacklistAccessToken(accessToken);
     }
   }
 
@@ -447,5 +527,6 @@ export class AuthService {
       where: { userId },
       data: { revoked: true },
     });
+    await this.jwtService.revokeUserAccessTokensFromNow(userId);
   }
 }

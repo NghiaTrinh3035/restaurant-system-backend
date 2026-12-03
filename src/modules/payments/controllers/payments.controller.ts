@@ -10,13 +10,18 @@ import {
   Query,
   Req,
   Res,
+  UseGuards,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { PaymentProvider } from '@prisma/client';
+import { Throttle } from '@nestjs/throttler';
+import { PaymentProvider, Role } from '@prisma/client';
 import type { Request, Response } from 'express';
 import { CurrentUser } from 'src/core/common/decorators/current-user.decorator';
 import { Public } from 'src/core/common/decorators/public.decorator';
 import { ResponseMessage } from 'src/core/common/decorators/response-message.decorator';
+import { Roles } from 'src/core/common/decorators/roles.decorator';
+import { JwtAuthGuard } from 'src/core/common/guards/jwt-auth.guard';
+import { RolesGuard } from 'src/core/common/guards/roles.guard';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
 import { CreatePaymentDto } from '../dto/create-payment.dto';
 import { QueryPaymentDto } from '../dto/query-payment.dto';
@@ -31,23 +36,16 @@ export class PaymentsController {
 
   @Post('create')
   @Public()
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
   @HttpCode(HttpStatus.CREATED)
-  @ApiOperation({ summary: 'Khởi tạo link thanh toán trực tuyến (MoMo)' })
+  @ApiOperation({ summary: 'Khởi tạo link thanh toán trực tuyến (MoMo/SePay)' })
   @ResponseMessage('Khởi tạo giao dịch thanh toán thành công.')
   async createPayment(
     @Body() dto: CreatePaymentDto,
     @Req() req: Request,
     @CurrentUser() user?: ICurrentUser,
   ) {
-    const forwardedFor = req.headers['x-forwarded-for'];
-    const rawIp =
-      typeof forwardedFor === 'string'
-        ? forwardedFor
-        : Array.isArray(forwardedFor)
-          ? forwardedFor[0]
-          : req.ip;
-
-    return this.paymentsService.createPayment(dto, user, rawIp);
+    return this.paymentsService.createPayment(dto, user, req.ip);
   }
 
   @Post('momo/ipn')
@@ -98,19 +96,21 @@ export class PaymentsController {
   }
 
   @Get()
-  @Public()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.USER, Role.STAFF, Role.ADMIN)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Tra cứu lịch sử giao dịch theo đơn mang về hoặc đơn đặt bàn' })
   @ResponseMessage('Lấy danh sách giao dịch thanh toán thành công.')
   async getPaymentsByTarget(
     @Query() query: QueryPaymentDto,
-    @CurrentUser() user?: ICurrentUser,
+    @CurrentUser() user: ICurrentUser,
   ) {
     return this.paymentsService.getPaymentsByTarget(query, user);
   }
 
   @Post(':transactionCode/cancel')
   @Public()
+  @Throttle({ default: { limit: 15, ttl: 60000 } })
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Hủy giao dịch thanh toán đang chờ (khi khách hủy hoặc cổng báo lỗi)' })
   @ResponseMessage('Đã cập nhật trạng thái hủy giao dịch thanh toán.')

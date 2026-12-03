@@ -1,3 +1,5 @@
+import { escapeHtml } from '../helpers/html-escape.helper';
+
 export interface PickupOrderInvoiceEmailData {
   customerName: string;
   orderCode: string;
@@ -31,7 +33,14 @@ function formatDate(dateStr: string): string {
 }
 
 export function buildPickupOrderInvoiceEmailTemplate(data: PickupOrderInvoiceEmailData): string {
-  const formattedDate = formatDate(data.pickupDate);
+  const formattedDate = escapeHtml(formatDate(data.pickupDate));
+  const customerName = escapeHtml(data.customerName);
+  const orderCode = escapeHtml(data.orderCode);
+  const branchName = escapeHtml(data.branchName);
+  const branchAddress = escapeHtml(data.branchAddress);
+  const branchPhone = escapeHtml(data.branchPhone);
+  const pickupTime = escapeHtml(data.pickupTime);
+  const specialNotes = escapeHtml(data.specialNotes);
 
   return `
 <!DOCTYPE html>
@@ -54,7 +63,7 @@ export function buildPickupOrderInvoiceEmailTemplate(data: PickupOrderInvoiceEma
       <!-- MAIN CONTENT -->
       <div style="padding: 32px 28px;">
         <p style="font-size: 15px; color: #334155; margin: 0 0 16px;">
-          Xin chào <strong>${data.customerName}</strong>,
+          Xin chào <strong>${customerName}</strong>,
         </p>
         <p style="font-size: 14px; color: #475569; margin: 0 0 24px; line-height: 1.6;">
           Đơn hàng mang về của quý khách đã được tạo thành công! Nhà bếp chi nhánh sẽ chuẩn bị các món ăn nóng hổi và đóng gói cẩn thận đúng theo lịch hẹn của quý khách.
@@ -64,7 +73,7 @@ export function buildPickupOrderInvoiceEmailTemplate(data: PickupOrderInvoiceEma
         <div style="background-color: #fff7ed; border: 2px dashed #fdba74; border-radius: 12px; padding: 18px 24px; text-align: center; margin-bottom: 24px;">
           <span style="font-size: 12px; text-transform: uppercase; color: #c2410c; font-weight: 700; letter-spacing: 1px;">Mã nhận hàng của quý khách</span>
           <div style="font-size: 28px; font-weight: 900; color: #ea580c; font-family: monospace; letter-spacing: 2px; margin-top: 4px;">
-            ${data.orderCode}
+            ${orderCode}
           </div>
           <p style="margin: 4px 0 0; font-size: 12px; color: #7c2d12;">Đọc hoặc xuất trình mã này tại quầy mang về để nhận món</p>
         </div>
@@ -73,38 +82,38 @@ export function buildPickupOrderInvoiceEmailTemplate(data: PickupOrderInvoiceEma
         <table style="width: 100%; border-collapse: collapse; font-size: 14px; margin-bottom: 24px;">
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b; width: 38%;">Chi nhánh lấy món:</td>
-            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${data.branchName}</td>
+            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${branchName}</td>
           </tr>
           ${
-            data.branchAddress
+            branchAddress
               ? `
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Địa chỉ chi nhánh:</td>
-            <td style="padding: 10px 0; color: #0f172a;">${data.branchAddress}</td>
+            <td style="padding: 10px 0; color: #0f172a;">${branchAddress}</td>
           </tr>
           `
               : ''
           }
           ${
-            data.branchPhone
+            branchPhone
               ? `
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Hotline chi nhánh:</td>
-            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${data.branchPhone}</td>
+            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${branchPhone}</td>
           </tr>
           `
               : ''
           }
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Thời gian hẹn lấy:</td>
-            <td style="padding: 10px 0; color: #ea580c; font-weight: 700;">${data.pickupTime} · Ngày ${formattedDate}</td>
+            <td style="padding: 10px 0; color: #ea580c; font-weight: 700;">${pickupTime} · Ngày ${formattedDate}</td>
           </tr>
           ${
-            data.specialNotes
+            specialNotes
               ? `
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Ghi chú đơn hàng:</td>
-            <td style="padding: 10px 0; color: #475569; font-style: italic;">"${data.specialNotes}"</td>
+            <td style="padding: 10px 0; color: #475569; font-style: italic;">"${specialNotes}"</td>
           </tr>
           `
               : ''
@@ -131,8 +140,8 @@ export function buildPickupOrderInvoiceEmailTemplate(data: PickupOrderInvoiceEma
                   (item) => `
                 <tr style="border-bottom: 1px solid #f1f5f9;">
                   <td style="padding: 12px 14px; color: #0f172a; font-weight: 500;">
-                    <div>${item.name}</div>
-                    ${item.note ? `<div style="font-size: 11px; color: #64748b; font-style: italic; margin-top: 2px;">Ghi chú: ${item.note}</div>` : ''}
+                    <div>${escapeHtml(item.name)}</div>
+                    ${item.note ? `<div style="font-size: 11px; color: #64748b; font-style: italic; margin-top: 2px;">Ghi chú: ${escapeHtml(item.note)}</div>` : ''}
                   </td>
                   <td style="padding: 12px 8px; text-align: center; color: #475569; font-weight: 600;">x${item.quantity}</td>
                   <td style="padding: 12px 8px; text-align: right; color: #64748b;">${formatCurrency(Number(item.unitPrice))}</td>

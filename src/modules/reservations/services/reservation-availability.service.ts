@@ -7,8 +7,8 @@ import {
 import { PrismaService } from 'src/prisma/prisma.service';
 import { QueryAvailableSlotsDto } from '../dto/query-available-slots.dto';
 import {
-  ACTIVE_RESERVATION_STATUSES,
   MAX_RESERVATION_TABLES,
+  buildActiveReservationWhere,
   getReservationTableIds,
   MAX_ADVANCE_DAYS,
   MIN_LEAD_TIME_MINUTES,
@@ -136,7 +136,7 @@ export class ReservationAvailabilityService {
       where: {
         branchId,
         reservationDate: toDateOnly(dateStr),
-        status: { in: ACTIVE_RESERVATION_STATUSES },
+        ...buildActiveReservationWhere(),
       },
       select: {
         id: true,

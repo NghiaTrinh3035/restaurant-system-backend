@@ -72,20 +72,15 @@ export function resolvePublicBackendBaseUrl(
  */
 export function buildReservationQrImageUrl(params: {
   reservationCode: string;
-  secret?: string;
+  secret: string;
   backendPublicUrl?: string;
   paymentCallbackBaseUrl?: string;
 }): string {
-  const secret =
-    params.secret ||
-    process.env.JWT_ACCESS_SECRET ||
-    process.env.JWT_SECRET ||
-    'foodhub-qr-secret';
   const baseUrl = resolvePublicBackendBaseUrl(
-    params.backendPublicUrl ?? process.env.BACKEND_PUBLIC_URL,
-    params.paymentCallbackBaseUrl ?? process.env.PAYMENT_CALLBACK_BASE_URL,
+    params.backendPublicUrl,
+    params.paymentCallbackBaseUrl,
   );
-  const sig = signReservationQrCode(params.reservationCode, secret);
+  const sig = signReservationQrCode(params.reservationCode, params.secret);
   return `${baseUrl}/api/reservations/${encodeURIComponent(params.reservationCode)}/qr.png?sig=${sig}`;
 }
 

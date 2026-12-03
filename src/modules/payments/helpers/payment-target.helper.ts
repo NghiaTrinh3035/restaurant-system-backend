@@ -32,6 +32,10 @@ export function assertPaymentOwnership(
   branchId: string | null,
   user?: ICurrentUser,
 ) {
+  if (user?.role === Role.KITCHEN) {
+    throw new ForbiddenException('Tài khoản bếp không có quyền thao tác giao dịch thanh toán.');
+  }
+
   if (ownerUserId) {
     if (!user) {
       throw new UnauthorizedException('Vui lòng đăng nhập để thực hiện thao tác thanh toán cho đơn này.');
@@ -39,15 +43,100 @@ export function assertPaymentOwnership(
     if (user.role === Role.USER && ownerUserId !== user.id) {
       throw new ForbiddenException('Bạn không có quyền truy cập giao dịch của đơn này.');
     }
+  } else if (user && user.role === Role.USER) {
+    throw new ForbiddenException('Bạn không có quyền truy cập giao dịch của đơn này.');
   }
 
-  if (user && user.role === Role.STAFF && user.branchId && branchId && branchId !== user.branchId) {
-    throw new ForbiddenException('Bạn chỉ được phép thao tác giao dịch thuộc chi nhánh của mình.');
+  if (user && user.role === Role.STAFF) {
+    if (!user.branchId || !branchId || branchId !== user.branchId) {
+      throw new ForbiddenException('Bạn chỉ được phép thao tác giao dịch thuộc chi nhánh của mình.');
+    }
   }
 }
 
+export const PAYMENT_PUBLIC_DETAILS_SELECT = {
+  id: true,
+  transactionCode: true,
+  provider: true,
+  purpose: true,
+  status: true,
+  amount: true,
+  gatewayResponseCode: true,
+  paidAt: true,
+  expiresAt: true,
+  reservationId: true,
+  pickupOrderId: true,
+} as const;
+
+export const PAYMENT_HISTORY_SELECT = {
+  id: true,
+  transactionCode: true,
+  provider: true,
+  purpose: true,
+  status: true,
+  amount: true,
+  gatewayTransId: true,
+  gatewayResponseCode: true,
+  paidAt: true,
+  refundedAt: true,
+  refundReason: true,
+  expiresAt: true,
+  createdAt: true,
+} as const;
+
+export const PAYMENT_WITH_TARGET_INCLUDE = {
+  pickupOrder: { select: { id: true, orderCode: true, branchId: true, userId: true, status: true } },
+  reservation: { select: { id: true, reservationCode: true, branchId: true, userId: true, status: true } },
+} as const;
+
+export function formatTransactionWithTarget(tx: {
+  id: string;
+  transactionCode: string;
+  provider: unknown;
+  purpose: unknown;
+  status: unknown;
+  amount: unknown;
+  gatewayResponseCode: string | null;
+  paidAt: Date | null;
+  expiresAt: Date;
+  createdAt: Date;
+  pickupOrder: { id: string; orderCode: string; branchId: string; status: PickupOrderStatus } | null;
+  reservation: { id: string; reservationCode: string; branchId: string; status: ReservationStatus } | null;
+}) {
+  return {
+    id: tx.id,
+    transactionCode: tx.transactionCode,
+    provider: tx.provider,
+    purpose: tx.purpose,
+    status: tx.status,
+    amount: Number(tx.amount),
+    gatewayResponseCode: tx.gatewayResponseCode,
+    paidAt: tx.paidAt,
+    expiresAt: tx.expiresAt,
+    createdAt: tx.createdAt,
+    pickupOrder: tx.pickupOrder
+      ? {
+          id: tx.pickupOrder.id,
+          orderCode: tx.pickupOrder.orderCode,
+          branchId: tx.pickupOrder.branchId,
+          status: tx.pickupOrder.status,
+        }
+      : null,
+    reservation: tx.reservation
+      ? {
+          id: tx.reservation.id,
+          reservationCode: tx.reservation.reservationCode,
+          branchId: tx.reservation.branchId,
+          status: tx.reservation.status,
+        }
+      : null,
+  };
+}
+
+type PaymentPrismaClient = Pick<PrismaService, 'pickupOrder' | 'reservation'>;
+
 export async function resolvePaymentTarget(
-  prisma: PrismaService,
+  prisma: PaymentPrismaClient,
   dto: CreatePaymentDto,
   user?: ICurrentUser,
 ): Promise<ResolvedPaymentTarget> {
@@ -65,7 +154,7 @@ export async function resolvePaymentTarget(
 }
 
 async function resolvePickupOrderTarget(
-  prisma: PrismaService,
+  prisma: PaymentPrismaClient,
   pickupOrderId: string,
   user?: ICurrentUser,
 ): Promise<ResolvedPaymentTarget> {
@@ -106,7 +195,7 @@ async function resolvePickupOrderTarget(
 }
 
 async function resolveReservationTarget(
-  prisma: PrismaService,
+  prisma: PaymentPrismaClient,
   reservationId: string,
   purpose: PaymentPurpose,
   user?: ICurrentUser,

@@ -4,7 +4,8 @@ import { CreateMenuItemDto } from '../dto/create-menu-item.dto';
 import { UpdateMenuItemDto } from '../dto/update-menu-item.dto';
 import { QueryMenuItemsDto } from '../dto/query-menu-items.dto';
 import { PaginationMetaDto } from '../../../core/dto/api-response.dto';
-import { Prisma } from '@prisma/client';
+import { Prisma, Role } from '@prisma/client';
+import type { ICurrentUser } from '../../../core/common/interfaces/current-user.interface';
 
 @Injectable()
 export class MenuItemsService {
@@ -18,46 +19,49 @@ export class MenuItemsService {
       throw new BadRequestException('Danh mục món ăn không tồn tại.');
     }
 
-    const item = await this.prisma.menuItem.create({
-      data: {
-        name: dto.name,
-        description: dto.description,
-        price: new Prisma.Decimal(dto.price),
-        originalPrice: dto.originalPrice !== undefined && dto.originalPrice !== null 
-          ? new Prisma.Decimal(dto.originalPrice) 
-          : null,
-        imageUrl: dto.imageUrl,
-        isFeatured: dto.isFeatured,
-        preparationTime: dto.preparationTime,
-        isActive: dto.isActive,
-        categoryId: dto.categoryId,
-      },
-      include: {
-        category: true,
-      },
-    });
-
-    // Tự động gán món mới vào danh sách món của tất cả các chi nhánh hiện có
-    const branches = await this.prisma.restaurantBranch.findMany({ select: { id: true } });
-    if (branches.length > 0) {
-      await this.prisma.branchMenuItem.createMany({
-        data: branches.map(b => ({
-          branchId: b.id,
-          menuItemId: item.id,
-          isAvailable: true,
-          isActive: true,
-        })),
-        skipDuplicates: true,
+    return this.prisma.$transaction(async (tx) => {
+      const item = await tx.menuItem.create({
+        data: {
+          name: dto.name,
+          description: dto.description,
+          price: new Prisma.Decimal(dto.price),
+          originalPrice: dto.originalPrice !== undefined && dto.originalPrice !== null
+            ? new Prisma.Decimal(dto.originalPrice)
+            : null,
+          imageUrl: dto.imageUrl,
+          isFeatured: dto.isFeatured,
+          preparationTime: dto.preparationTime,
+          isActive: dto.isActive,
+          categoryId: dto.categoryId,
+        },
+        include: {
+          category: true,
+        },
       });
-    }
 
-    return item;
+      // Tự động gán món mới vào danh sách món của tất cả các chi nhánh hiện có
+      const branches = await tx.restaurantBranch.findMany({ select: { id: true } });
+      if (branches.length > 0) {
+        await tx.branchMenuItem.createMany({
+          data: branches.map((b) => ({
+            branchId: b.id,
+            menuItemId: item.id,
+            isAvailable: true,
+            isActive: true,
+          })),
+          skipDuplicates: true,
+        });
+      }
+
+      return item;
+    });
   }
 
-  async findAll(query: QueryMenuItemsDto) {
+  async findAll(query: QueryMenuItemsDto, user?: ICurrentUser) {
+    const canViewInactive = user?.role === Role.ADMIN || user?.role === Role.STAFF;
     const where: Prisma.MenuItemWhereInput = {};
 
-    if (!query.includeInactive) {
+    if (!canViewInactive || !query.includeInactive) {
       where.isActive = true;
     }
 
@@ -104,21 +108,22 @@ export class MenuItemsService {
     };
   }
 
-  async findOne(id: string) {
+  async findOne(id: string, user?: ICurrentUser) {
+    const canViewInactive = user?.role === Role.ADMIN || user?.role === Role.STAFF;
     const item = await this.prisma.menuItem.findUnique({
       where: { id },
       include: {
         category: true,
       },
     });
-    if (!item) {
+    if (!item || (!canViewInactive && !item.isActive)) {
       throw new NotFoundException('Không tìm thấy món ăn.');
     }
     return item;
   }
 
   async update(id: string, dto: UpdateMenuItemDto) {
-    await this.findOne(id);
+    await this.findOne(id, { id: '', email: '', role: Role.ADMIN });
 
     if (dto.categoryId) {
       const category = await this.prisma.menuCategory.findUnique({
@@ -154,7 +159,7 @@ export class MenuItemsService {
   }
 
   async remove(id: string) {
-    await this.findOne(id);
+    await this.findOne(id, { id: '', email: '', role: Role.ADMIN });
     return this.prisma.menuItem.update({
       where: { id },
       data: { isActive: false },

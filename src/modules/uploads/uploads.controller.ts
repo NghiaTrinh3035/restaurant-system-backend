@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Controller,
   HttpCode,
   HttpStatus,
@@ -8,6 +9,7 @@ import {
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiBody, ApiConsumes, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Role } from '@prisma/client';
@@ -19,7 +21,7 @@ import { JwtAuthGuard } from 'src/core/common/guards/jwt-auth.guard';
 import { RolesGuard } from 'src/core/common/guards/roles.guard';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
 import { UploadImageQueryDto } from './dto/upload-image-query.dto';
-import { MAX_UPLOAD_IMAGE_BYTES, UploadsService } from './uploads.service';
+import { ALLOWED_UPLOAD_MIME_TYPES, MAX_UPLOAD_IMAGE_BYTES, UploadsService } from './uploads.service';
 
 @ApiTags('Uploads')
 @ApiBearerAuth()
@@ -29,6 +31,7 @@ export class UploadsController {
   constructor(private readonly uploadsService: UploadsService) {}
 
   @Post('image')
+  @Throttle({ default: { limit: 10, ttl: 60000 } }) // Tối đa 10 ảnh / 1 phút
   @HttpCode(HttpStatus.CREATED)
   @Roles(Role.USER, Role.STAFF, Role.KITCHEN, Role.ADMIN)
   @ApiOperation({ summary: 'Tải ảnh trực tiếp lên Cloudinary (multipart/form-data)' })
@@ -51,6 +54,16 @@ export class UploadsController {
       storage: memoryStorage(),
       limits: {
         fileSize: MAX_UPLOAD_IMAGE_BYTES,
+      },
+      fileFilter: (_req, file, callback) => {
+        if (!ALLOWED_UPLOAD_MIME_TYPES.has(file.mimetype)) {
+          callback(
+            new BadRequestException('Chỉ hỗ trợ tệp ảnh định dạng JPG, PNG hoặc WEBP.'),
+            false,
+          );
+          return;
+        }
+        callback(null, true);
       },
     }),
   )

@@ -1,12 +1,16 @@
 import {
-    IsEnum,
-    IsNumber,
-    IsOptional,
-    IsString,
-    IsUrl,
-    ValidateIf,
-    ValidateNested,
-} from "class-validator";
+  IsDefined,
+  IsEnum,
+  IsNotEmptyObject,
+  IsNumber,
+  IsOptional,
+  IsString,
+  IsUrl,
+  Max,
+  Min,
+  ValidateIf,
+  ValidateNested,
+} from 'class-validator';
 import { Transform, Type } from 'class-transformer';
 import { RestaurantBranchStatus } from '@prisma/client';
 
@@ -25,6 +29,8 @@ export class CreateRestaurantBranchDto {
     @IsString()
     name: string;
 
+    @IsDefined({ message: 'Vui lòng cung cấp địa chỉ chi nhánh.' })
+    @IsNotEmptyObject()
     @ValidateNested()
     @Type(() => CreateRestaurantBranchAddressDto)
     address: CreateRestaurantBranchAddressDto;
@@ -33,11 +39,16 @@ export class CreateRestaurantBranchDto {
     phone: string;
 
     @IsNumber()
+    @Min(-90)
+    @Max(90)
     latitude: number;
 
     @IsNumber()
+    @Min(-180)
+    @Max(180)
     longitude: number;
 
+    @IsOptional()
     @IsEnum(RestaurantBranchStatus)
     status?: RestaurantBranchStatus;
 

@@ -5,6 +5,7 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Put,
@@ -13,6 +14,7 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { ReservationsService } from '../services/reservations.service';
@@ -45,6 +47,7 @@ export class ReservationsController {
 
   @Post()
   @Public()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @HttpCode(HttpStatus.CREATED)
   @ResponseMessage('Đặt bàn trực tuyến thành công.')
   async createReservation(
@@ -52,15 +55,7 @@ export class ReservationsController {
     @Req() req: Request,
     @CurrentUser() user?: ICurrentUser,
   ): Promise<Record<string, unknown>> {
-    const forwardedFor = req.headers['x-forwarded-for'];
-    const rawIp =
-      typeof forwardedFor === 'string'
-        ? forwardedFor
-        : Array.isArray(forwardedFor)
-          ? forwardedFor[0]
-          : req.ip;
-
-    return this.reservationsService.createReservation(dto, user, rawIp);
+    return this.reservationsService.createReservation(dto, user, req.ip);
   }
 
   @Get('available-slots')
@@ -84,6 +79,7 @@ export class ReservationsController {
 
   @Get()
   @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.USER, Role.STAFF, Role.ADMIN)
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Lấy danh sách đơn đặt bàn thành công.')
   async getReservations(
@@ -107,22 +103,24 @@ export class ReservationsController {
   }
 
   @Get(':id')
-  @Public()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.USER, Role.STAFF, Role.ADMIN)
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Lấy thông tin chi tiết đặt bàn thành công.')
   async getReservationById(
     @Param('id') id: string,
-    @CurrentUser() user?: ICurrentUser,
+    @CurrentUser() user: ICurrentUser,
   ) {
     return this.reservationsService.getReservationById(id, user);
   }
 
   @Patch(':id/cancel')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.USER, Role.STAFF, Role.ADMIN)
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Hủy đặt bàn thành công.')
   async cancelReservation(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: ICurrentUser,
     @Body('reason') reason?: string,
   ) {
@@ -130,24 +128,26 @@ export class ReservationsController {
   }
 
   @Get(':id/pre-orders')
-  @Public()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.USER, Role.STAFF, Role.ADMIN)
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Lấy danh sách món ăn đặt trước thành công.')
   async getPreOrders(
-    @Param('id') id: string,
-    @CurrentUser() user?: ICurrentUser,
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: ICurrentUser,
   ) {
     return this.reservationsService.getPreOrders(id, user);
   }
 
   @Put(':id/pre-orders')
-  @Public()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.USER, Role.STAFF, Role.ADMIN)
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Cập nhật món ăn đặt trước thành công.')
   async updatePreOrders(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdatePreOrdersDto,
-    @CurrentUser() user?: ICurrentUser,
+    @CurrentUser() user: ICurrentUser,
   ) {
     return this.reservationsService.addOrUpdatePreOrders(id, dto.items, user);
   }
@@ -158,7 +158,7 @@ export class ReservationsController {
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Cập nhật trạng thái đặt bàn thành công.')
   async updateReservationStatus(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateReservationStatusDto,
     @CurrentUser() user: ICurrentUser,
   ) {
@@ -178,11 +178,12 @@ export class ReservationsController {
   }
 
   @Get(':id/bill')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.USER, Role.STAFF, Role.ADMIN)
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Lấy thông tin hóa đơn quyết toán đặt bàn thành công.')
   async getReservationBill(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: ICurrentUser,
   ) {
     return this.billingService.getReservationBill(id, user);
@@ -194,19 +195,11 @@ export class ReservationsController {
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Quyết toán hóa đơn đặt bàn thành công.')
   async settleReservationBill(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: SettleBillDto,
     @Req() req: Request,
     @CurrentUser() user: ICurrentUser,
   ) {
-    const forwardedFor = req.headers['x-forwarded-for'];
-    const rawIp =
-      typeof forwardedFor === 'string'
-        ? forwardedFor
-        : Array.isArray(forwardedFor)
-          ? forwardedFor[0]
-          : req.ip;
-
-    return this.billingService.settleReservationBill(id, dto, user, rawIp);
+    return this.billingService.settleReservationBill(id, dto, user, req.ip);
   }
 }

@@ -6,6 +6,7 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Put,
@@ -60,7 +61,7 @@ export class RestaurantBranchController {
   @Public()
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Lấy thông tin chi nhánh nhà hàng thành công.')
-  async getRestaurantBranch(@Param('id') id: string) {
+  async getRestaurantBranch(@Param('id', ParseUUIDPipe) id: string) {
     return this.restaurantBranchService.getRestaurantBranch(id);
   }
 
@@ -79,7 +80,7 @@ export class RestaurantBranchController {
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.ADMIN)
   async updateRestaurantBranch(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateRestaurantBranchDto,
   ) {
     return this.restaurantBranchService.updateRestaurantBranch(id, dto);
@@ -90,7 +91,7 @@ export class RestaurantBranchController {
   @ResponseMessage('Xóa chi nhánh nhà hàng thành công.')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.ADMIN)
-  async deleteRestaurantBranch(@Param('id') id: string) {
+  async deleteRestaurantBranch(@Param('id', ParseUUIDPipe) id: string) {
     return this.restaurantBranchService.deleteRestaurantBranch(id);
   }
 
@@ -98,7 +99,7 @@ export class RestaurantBranchController {
   @Public()
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Lấy khung giờ hoạt động chi nhánh thành công.')
-  async getOperatingHours(@Param('id') id: string) {
+  async getOperatingHours(@Param('id', ParseUUIDPipe) id: string) {
     return this.restaurantBranchService.getOperatingHours(id);
   }
 
@@ -108,7 +109,7 @@ export class RestaurantBranchController {
   @Roles(Role.ADMIN, Role.STAFF)
   @ResponseMessage('Cập nhật khung giờ hoạt động chi nhánh thành công.')
   async updateOperatingHours(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateBranchOperatingHoursDto,
     @CurrentUser() user: ICurrentUser,
   ) {
@@ -121,7 +122,7 @@ export class RestaurantBranchController {
   @Roles(Role.ADMIN, Role.STAFF)
   @ResponseMessage('Lấy thống kê sức chứa chi nhánh thành công.')
   async getBranchCapacity(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: ICurrentUser,
   ) {
     return this.restaurantBranchService.getBranchCapacity(id, user);

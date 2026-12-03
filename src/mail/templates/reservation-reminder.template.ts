@@ -1,3 +1,5 @@
+import { escapeHtml, escapeSafeHttpUrl } from '../helpers/html-escape.helper';
+
 export interface ReservationReminderEmailData {
   customerName: string;
   reservationCode: string;
@@ -35,14 +37,21 @@ function formatDate(dateStr: string): string {
 }
 
 export function buildReservationReminderEmailTemplate(data: ReservationReminderEmailData): string {
-  const formattedDate = formatDate(data.reservationDate);
+  const formattedDate = escapeHtml(formatDate(data.reservationDate));
+  const customerName = escapeHtml(data.customerName);
+  const reservationCode = escapeHtml(data.reservationCode);
+  const branchName = escapeHtml(data.branchName);
+  const branchAddress = escapeHtml(data.branchAddress);
+  const branchPhone = escapeHtml(data.branchPhone);
+  const reservationTime = escapeHtml(data.reservationTime);
+  const safeQrUrl = escapeSafeHttpUrl(data.qrImageUrl);
   const hasOrders = data.orders && data.orders.length > 0;
   const totalOrderAmount = hasOrders
     ? data.orders!.reduce((sum, item) => sum + Number(item.subtotal), 0)
     : 0;
 
   const tableInfo = data.tableName
-    ? `Bàn ${data.tableName}${data.floor ? ` · Tầng ${data.floor}` : ''}`
+    ? `Bàn ${escapeHtml(data.tableName)}${data.floor ? ` · Tầng ${escapeHtml(data.floor)}` : ''}`
     : 'Nhà hàng sẽ sắp xếp khi quý khách đến';
 
   const ordersHtml = hasOrders
@@ -65,7 +74,7 @@ export function buildReservationReminderEmailTemplate(data: ReservationReminderE
               .map(
                 (item) => `
               <tr style="border-bottom: 1px solid #f1f5f9;">
-                <td style="padding: 10px 8px; color: #1e293b; font-weight: 500;">${item.name}</td>
+                <td style="padding: 10px 8px; color: #1e293b; font-weight: 500;">${escapeHtml(item.name)}</td>
                 <td style="padding: 10px 8px; text-align: center; color: #475569;">x${item.quantity}</td>
                 <td style="padding: 10px 8px; text-align: right; color: #64748b;">${formatCurrency(Number(item.unitPrice))}</td>
                 <td style="padding: 10px 8px; text-align: right; color: #0f172a; font-weight: 600;">${formatCurrency(Number(item.subtotal))}</td>
@@ -84,8 +93,8 @@ export function buildReservationReminderEmailTemplate(data: ReservationReminderE
     : '';
 
   const viewUrl = data.appPublicUrl
-    ? `${data.appPublicUrl.replace(/\/+$/, '')}/profile?tab=reservations`
-    : null;
+    ? escapeSafeHttpUrl(`${data.appPublicUrl.replace(/\/+$/, '')}/profile?tab=reservations`)
+    : '';
 
   return `
 <!DOCTYPE html>
@@ -108,23 +117,23 @@ export function buildReservationReminderEmailTemplate(data: ReservationReminderE
       <!-- MAIN CONTENT -->
       <div style="padding: 32px 28px;">
         <p style="font-size: 15px; color: #334155; margin: 0 0 16px;">
-          Xin chào <strong>${data.customerName}</strong>,
+          Xin chào <strong>${customerName}</strong>,
         </p>
         <p style="font-size: 14px; color: #475569; margin: 0 0 24px; line-height: 1.6;">
-          FoodHub xin nhắc quý khách có lịch hẹn dùng bữa tại <strong>${data.branchName}</strong> vào lúc <strong style="color: #ea580c;">${data.reservationTime} hôm nay (${formattedDate})</strong>. Chúng tôi đã sẵn sàng chào đón quý khách!
+          FoodHub xin nhắc quý khách có lịch hẹn dùng bữa tại <strong>${branchName}</strong> vào lúc <strong style="color: #ea580c;">${reservationTime} hôm nay (${formattedDate})</strong>. Chúng tôi đã sẵn sàng chào đón quý khách!
         </p>
 
         <!-- CODE & QR BOX -->
         <div style="background-color: #fff7ed; border: 2px dashed #fdba74; border-radius: 12px; padding: 20px 24px; text-align: center; margin-bottom: 24px;">
           <span style="font-size: 12px; text-transform: uppercase; color: #c2410c; font-weight: 700; letter-spacing: 1px;">Mã đặt bàn & QR Check-in</span>
           <div style="font-size: 26px; font-weight: 900; color: #ea580c; font-family: monospace; letter-spacing: 2px; margin-top: 4px;">
-            ${data.reservationCode}
+            ${reservationCode}
           </div>
           ${
-            data.qrImageUrl
+            safeQrUrl
               ? `
           <div style="margin: 16px auto 10px; display: inline-block; background-color: #ffffff; padding: 12px; border-radius: 12px; border: 1px solid #fed7aa; box-shadow: 0 2px 8px rgba(234, 88, 12, 0.08);">
-            <img src="${data.qrImageUrl}" alt="Mã QR Check-in ${data.reservationCode}" width="180" height="180" style="display: block; width: 180px; height: 180px; border: 0;" />
+            <img src="${safeQrUrl}" alt="Mã QR Check-in ${reservationCode}" width="180" height="180" style="display: block; width: 180px; height: 180px; border: 0;" />
           </div>
           `
               : ''
@@ -136,31 +145,31 @@ export function buildReservationReminderEmailTemplate(data: ReservationReminderE
         <table style="width: 100%; border-collapse: collapse; font-size: 14px; margin-bottom: 20px;">
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b; width: 38%;">Chi nhánh:</td>
-            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${data.branchName}</td>
+            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${branchName}</td>
           </tr>
           ${
-            data.branchAddress
+            branchAddress
               ? `
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Địa chỉ chi nhánh:</td>
-            <td style="padding: 10px 0; color: #0f172a;">${data.branchAddress}</td>
+            <td style="padding: 10px 0; color: #0f172a;">${branchAddress}</td>
           </tr>
           `
               : ''
           }
           ${
-            data.branchPhone
+            branchPhone
               ? `
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Hotline chi nhánh:</td>
-            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${data.branchPhone}</td>
+            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${branchPhone}</td>
           </tr>
           `
               : ''
           }
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Thời gian hẹn:</td>
-            <td style="padding: 10px 0; color: #ea580c; font-weight: 700;">${data.reservationTime} · Ngày ${formattedDate}</td>
+            <td style="padding: 10px 0; color: #ea580c; font-weight: 700;">${reservationTime} · Ngày ${formattedDate}</td>
           </tr>
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Số lượng khách:</td>

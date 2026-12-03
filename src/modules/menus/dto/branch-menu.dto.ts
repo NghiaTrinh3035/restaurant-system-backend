@@ -1,11 +1,13 @@
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
+  IsArray,
+  IsBoolean,
+  IsNumber,
   IsOptional,
   IsString,
   IsUUID,
-  IsBoolean,
-  IsNumber,
   Min,
-  IsArray,
   ValidateIf,
 } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
@@ -72,6 +74,8 @@ export class UpdateBranchMenuPriceDto {
 export class BulkUpdateBranchMenuDto {
   @ApiProperty({ description: 'Danh sách ID món ăn cần cập nhật', type: [String] })
   @IsArray()
+  @ArrayMinSize(1, { message: 'Danh sách món ăn không được để trống.' })
+  @ArrayMaxSize(100, { message: 'Chỉ cập nhật hàng loạt tối đa 100 món mỗi lần.' })
   @IsUUID('all', { each: true })
   menuItemIds: string[];
 

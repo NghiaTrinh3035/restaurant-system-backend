@@ -5,12 +5,15 @@ import {
   Body,
   Patch,
   Param,
+  ParseUUIDPipe,
   Delete,
   Query,
   UseGuards,
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
+import { CurrentUser } from '../../../core/common/decorators/current-user.decorator';
+import type { ICurrentUser } from '../../../core/common/interfaces/current-user.interface';
 import { MenuCategoriesService } from '../services/menu-categories.service';
 import { CreateMenuCategoryDto } from '../dto/create-menu-category.dto';
 import { UpdateMenuCategoryDto } from '../dto/update-menu-category.dto';
@@ -33,8 +36,8 @@ export class MenuCategoriesController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Lấy danh sách danh mục món ăn (hỗ trợ phân trang)' })
   @ResponseMessage('Lấy danh sách danh mục món ăn thành công.')
-  findAll(@Query() query: QueryMenuCategoriesDto) {
-    return this.menuCategoriesService.findAll(query);
+  findAll(@Query() query: QueryMenuCategoriesDto, @CurrentUser() user?: ICurrentUser) {
+    return this.menuCategoriesService.findAll(query, user);
   }
 
   // PUBLIC
@@ -43,8 +46,8 @@ export class MenuCategoriesController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Lấy chi tiết một danh mục món ăn' })
   @ResponseMessage('Lấy chi tiết danh mục món ăn thành công.')
-  findOne(@Param('id') id: string) {
-    return this.menuCategoriesService.findOne(id);
+  findOne(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user?: ICurrentUser) {
+    return this.menuCategoriesService.findOne(id, user);
   }
 
   // ADMIN ONLY
@@ -67,7 +70,10 @@ export class MenuCategoriesController {
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Cập nhật danh mục món ăn (Chỉ Admin)' })
   @ResponseMessage('Cập nhật danh mục món ăn thành công.')
-  update(@Param('id') id: string, @Body() updateMenuCategoryDto: UpdateMenuCategoryDto) {
+  update(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() updateMenuCategoryDto: UpdateMenuCategoryDto,
+  ) {
     return this.menuCategoriesService.update(id, updateMenuCategoryDto);
   }
 
@@ -79,7 +85,7 @@ export class MenuCategoriesController {
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Ẩn danh mục món ăn (Chỉ Admin)' })
   @ResponseMessage('Ẩn danh mục món ăn thành công.')
-  remove(@Param('id') id: string) {
+  remove(@Param('id', ParseUUIDPipe) id: string) {
     return this.menuCategoriesService.remove(id);
   }
 }
