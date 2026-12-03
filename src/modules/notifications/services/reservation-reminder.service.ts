@@ -1,6 +1,7 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ReservationStatus } from '@prisma/client';
+import type Redis from 'ioredis';
 import { MailService } from 'src/mail/mail.service';
 import {
   addDaysToDateString,
@@ -11,11 +12,15 @@ import {
 } from 'src/modules/reservations/helpers/reservation.helper';
 import { buildReservationConfirmedMailPayload } from 'src/modules/reservations/helpers/reservation-bill.helper';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { REDIS_CLIENT } from 'src/redis/redis.module';
+import { acquireRedisLock } from 'src/redis/redis-cache.helper';
+import { mergeNotificationPreferences } from '../dtos/notification-preferences.dto';
 import { NotificationsService } from './notifications.service';
 
 /** Mặc định nhắc trước 120 phút (2 tiếng) so với giờ hẹn dùng bữa */
 export const DEFAULT_RESERVATION_REMINDER_MINUTES = 120;
 const REMINDER_POLL_INTERVAL_MS = 60_000;
+const RESERVATION_SCAN_LOCK_KEY = 'notifications:reservation-reminder:lock';
 
 /**
  * Kiểm tra thời điểm hẹn dùng bữa có nằm trong cửa sổ nhắc lịch (0, reminderMinutes] hay không.
@@ -53,6 +58,7 @@ export class ReservationReminderService implements OnModuleInit, OnModuleDestroy
     private readonly configService: ConfigService,
     private readonly mailService: MailService,
     private readonly notificationsService: NotificationsService,
+    @Optional() @Inject(REDIS_CLIENT) private readonly redis?: Redis,
   ) {}
 
   onModuleInit(): void {
@@ -76,6 +82,12 @@ export class ReservationReminderService implements OnModuleInit, OnModuleDestroy
     if (this.isScanning) return;
     this.isScanning = true;
     try {
+      const acquired = await acquireRedisLock(
+        this.redis,
+        RESERVATION_SCAN_LOCK_KEY,
+        55_000,
+      );
+      if (!acquired) return;
       await this.handleUpcomingReservationReminders();
     } catch (err) {
       this.logger.error('[Reminder] Lỗi khi quét lịch hẹn đặt bàn sắp tới:', err);
@@ -116,8 +128,10 @@ export class ReservationReminderService implements OnModuleInit, OnModuleDestroy
           orderBy: { createdAt: 'asc' },
         },
         orders: { include: { menuItem: true } },
-        user: { select: { email: true, fullName: true } },
+        user: { select: { email: true, fullName: true, notificationPreferences: true } },
       },
+      orderBy: [{ reservationDate: 'asc' }, { reservationTime: 'asc' }],
+      take: 200,
     });
 
     let processedCount = 0;
@@ -160,10 +174,10 @@ export class ReservationReminderService implements OnModuleInit, OnModuleDestroy
       }
 
       const recipientEmail = reservation.customerEmail || reservation.user?.email;
-      const emailAllowed = await this.notificationsService.isEmailCategoryEnabled(
-        reservation.userId,
-        'reservation',
-      );
+      const emailAllowed =
+        reservation.userId && reservation.user
+          ? mergeNotificationPreferences(reservation.user.notificationPreferences).email.reservation
+          : true;
       if (recipientEmail && emailAllowed) {
         this.mailService
           .sendReservationReminderEmail(

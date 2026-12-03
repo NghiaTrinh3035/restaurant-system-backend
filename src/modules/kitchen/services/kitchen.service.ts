@@ -105,6 +105,7 @@ export class KitchenService {
           },
         },
         orderBy: { createdAt: 'asc' },
+        take: 100,
       });
     }
 
@@ -132,6 +133,7 @@ export class KitchenService {
           },
         },
         orderBy: [{ pickupTime: 'asc' }, { createdAt: 'asc' }],
+        take: 100,
       });
     }
 

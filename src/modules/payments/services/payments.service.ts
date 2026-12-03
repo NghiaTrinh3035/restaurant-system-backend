@@ -24,12 +24,9 @@ import { NotificationsService } from 'src/modules/notifications/services/notific
 import { PrismaService } from 'src/prisma/prisma.service';
 import { REDIS_CLIENT } from 'src/redis/redis.module';
 import {
-  RESERVATION_BILL_INCLUDE,
   RESERVATION_LIST_INCLUDE,
   buildReservationConfirmedMailPayload,
-  buildReservationInvoiceMailPayload,
   closeReservationInvoicesInTx,
-  computeReservationBillBreakdown,
 } from 'src/modules/reservations/helpers/reservation-bill.helper';
 import { getReservationTableIds } from 'src/modules/reservations/helpers/reservation.helper';
 import { TableLockService } from 'src/modules/tables/services/table-lock.service';
@@ -50,6 +47,7 @@ import {
   assertPaymentOwnership,
   formatTransactionWithTarget,
   resolvePaymentTarget,
+  sendReservationSettlementInvoiceEmail,
 } from '../helpers/payment-target.helper';
 import { MomoCallbackRawPayload, MomoGatewayService } from './momo-gateway.service';
 import { SepayGatewayService, SepayIpnPayload } from './sepay-gateway.service';
@@ -892,14 +890,20 @@ export class PaymentsService {
 
                 const recipientEmail = confirmedRes.customerEmail || confirmedRes.user?.email;
                 if (recipientEmail) {
-                  this.mailService
-                    .sendReservationConfirmedEmail(
-                      recipientEmail,
-                      buildReservationConfirmedMailPayload(confirmedRes),
-                    )
-                    .catch((err) => {
-                      this.logger.error(`[Mail] Gửi email xác nhận đặt bàn thất bại cho ${recipientEmail}:`, err);
-                    });
+                  const emailAllowed = await this.notificationsService.isEmailCategoryEnabled(
+                    confirmedRes.userId,
+                    'reservation',
+                  );
+                  if (emailAllowed) {
+                    this.mailService
+                      .sendReservationConfirmedEmail(
+                        recipientEmail,
+                        buildReservationConfirmedMailPayload(confirmedRes),
+                      )
+                      .catch((err) => {
+                        this.logger.error(`[Mail] Gửi email xác nhận đặt bàn thất bại cho ${recipientEmail}:`, err);
+                      });
+                  }
                 }
               }
             } else {
@@ -930,12 +934,15 @@ export class PaymentsService {
                 );
               }
 
-              this.sendSettlementInvoiceEmail(
-                txRecord.reservationId,
-                txRecord.transactionCode,
-                txRecord.provider,
-                Number(txRecord.amount),
-              ).catch((err) => {
+              sendReservationSettlementInvoiceEmail({
+                prisma: this.prisma,
+                mailService: this.mailService,
+                notificationsService: this.notificationsService,
+                reservationId: txRecord.reservationId,
+                transactionCode: txRecord.transactionCode,
+                provider: txRecord.provider,
+                settlementAmount: Number(txRecord.amount),
+              }).catch((err) => {
                 this.logger.error('[Mail] Gửi email hóa đơn quyết toán thất bại:', err);
               });
             }
@@ -953,41 +960,5 @@ export class PaymentsService {
         this.logger.warn(`Không thể giải phóng Redis lock ${lockKey}:`, err);
       }
     }
-  }
-
-  private async sendSettlementInvoiceEmail(
-    reservationId: string,
-    transactionCode: string,
-    provider: PaymentProvider,
-    settlementAmount: number,
-  ) {
-    const reservation = await this.prisma.reservation.findUnique({
-      where: { id: reservationId },
-      include: RESERVATION_BILL_INCLUDE,
-    });
-
-    if (!reservation) return;
-    const recipientEmail = reservation.customerEmail || reservation.user?.email;
-    if (!recipientEmail) return;
-
-    const breakdown = computeReservationBillBreakdown(reservation);
-
-    await this.mailService.sendReservationInvoiceEmail(
-      recipientEmail,
-      buildReservationInvoiceMailPayload({
-        customerName: reservation.customerName,
-        reservationCode: reservation.reservationCode,
-        reservationDate: reservation.reservationDate,
-        reservationTime: reservation.reservationTime,
-        branch: reservation.branch,
-        table: reservation.table,
-        items: breakdown.items,
-        totalFoodAmount: breakdown.totalFoodAmount,
-        depositAmount: breakdown.depositAmount,
-        settlementAmount,
-        provider,
-        transactionCode,
-      }),
-    );
   }
 }

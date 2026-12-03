@@ -1,5 +1,15 @@
-import { Injectable, NotFoundException, ConflictException } from '@nestjs/common';
+import { Injectable, Inject, NotFoundException, ConflictException } from '@nestjs/common';
+import type Redis from 'ioredis';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { REDIS_CLIENT } from '../../../redis/redis.module';
+import {
+  CACHE_PREFIX,
+  CACHE_TTL,
+  buildStableCacheKey,
+  getCachedJson,
+  invalidateCacheByPrefix,
+  setCachedJson,
+} from '../../../redis/redis-cache.helper';
 import { CreateMenuCategoryDto } from '../dto/create-menu-category.dto';
 import { UpdateMenuCategoryDto } from '../dto/update-menu-category.dto';
 import { QueryMenuCategoriesDto } from '../dto/query-menu-categories.dto';
@@ -9,7 +19,18 @@ import type { ICurrentUser } from '../../../core/common/interfaces/current-user.
 
 @Injectable()
 export class MenuCategoriesService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+  ) {}
+
+  private async invalidateCatalogCaches(): Promise<void> {
+    await Promise.all([
+      invalidateCacheByPrefix(this.redis, CACHE_PREFIX.MENU_CATEGORIES),
+      invalidateCacheByPrefix(this.redis, CACHE_PREFIX.MENU_ITEMS),
+      invalidateCacheByPrefix(this.redis, CACHE_PREFIX.PUBLIC_BRANCH_MENU),
+    ]);
+  }
 
   async create(createMenuCategoryDto: CreateMenuCategoryDto) {
     const existing = await this.prisma.menuCategory.findUnique({
@@ -19,9 +40,11 @@ export class MenuCategoriesService {
       throw new ConflictException('Tên danh mục đã tồn tại');
     }
     try {
-      return await this.prisma.menuCategory.create({
+      const created = await this.prisma.menuCategory.create({
         data: createMenuCategoryDto,
       });
+      await this.invalidateCatalogCaches();
+      return created;
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         throw new ConflictException('Tên danh mục đã tồn tại');
@@ -32,6 +55,26 @@ export class MenuCategoriesService {
 
   async findAll(query?: QueryMenuCategoriesDto, user?: ICurrentUser) {
     const canViewInactive = user?.role === Role.ADMIN || user?.role === Role.STAFF;
+    const page = query ? query.page : 1;
+    const limit = query ? query.limit : 10;
+
+    const cacheKey = buildStableCacheKey(CACHE_PREFIX.MENU_CATEGORIES, {
+      scope: canViewInactive ? 'internal' : 'public',
+      isActive: query?.isActive,
+      includeInactive: query?.includeInactive,
+      search: query?.search?.trim().toLowerCase(),
+      page,
+      limit,
+    });
+
+    const cached = await getCachedJson<{ items: unknown[]; meta: PaginationMetaDto }>(
+      this.redis,
+      cacheKey,
+    );
+    if (cached) {
+      return cached;
+    }
+
     const where: Prisma.MenuCategoryWhereInput = {};
 
     if (!canViewInactive) {
@@ -49,8 +92,6 @@ export class MenuCategoriesService {
       };
     }
 
-    const page = query ? query.page : 1;
-    const limit = query ? query.limit : 10;
     const skip = (page - 1) * limit;
 
     const [items, totalItems] = await Promise.all([
@@ -64,26 +105,51 @@ export class MenuCategoriesService {
     ]);
 
     const meta = new PaginationMetaDto(page, limit, totalItems);
+    const result = { items, meta };
 
-    return {
-      items,
-      meta,
-    };
+    await setCachedJson(
+      this.redis,
+      cacheKey,
+      result,
+      CACHE_TTL.MENU_CATALOG_SECONDS,
+    );
+
+    return result;
   }
 
   async findOne(id: string, user?: ICurrentUser) {
     const canViewInactive = user?.role === Role.ADMIN || user?.role === Role.STAFF;
+    const cacheKey = `${CACHE_PREFIX.MENU_CATEGORIES}detail:${canViewInactive ? 'internal' : 'public'}:${id}`;
+    const cached = await getCachedJson<Awaited<ReturnType<PrismaService['menuCategory']['findUnique']>>>(
+      this.redis,
+      cacheKey,
+    );
+    if (cached) {
+      return cached;
+    }
+
     const category = await this.prisma.menuCategory.findUnique({
       where: { id },
     });
     if (!category || (!canViewInactive && !category.isActive)) {
       throw new NotFoundException('Không tìm thấy danh mục');
     }
+
+    await setCachedJson(
+      this.redis,
+      cacheKey,
+      category,
+      CACHE_TTL.MENU_CATALOG_SECONDS,
+    );
+
     return category;
   }
 
   async update(id: string, updateMenuCategoryDto: UpdateMenuCategoryDto) {
-    await this.findOne(id, { id: '', email: '', role: Role.ADMIN });
+    const current = await this.prisma.menuCategory.findUnique({ where: { id } });
+    if (!current) {
+      throw new NotFoundException('Không tìm thấy danh mục');
+    }
 
     if (updateMenuCategoryDto.name) {
       const existing = await this.prisma.menuCategory.findFirst({
@@ -98,10 +164,12 @@ export class MenuCategoriesService {
     }
 
     try {
-      return await this.prisma.menuCategory.update({
+      const updated = await this.prisma.menuCategory.update({
         where: { id },
         data: updateMenuCategoryDto,
       });
+      await this.invalidateCatalogCaches();
+      return updated;
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
         throw new ConflictException('Tên danh mục đã tồn tại');
@@ -111,10 +179,16 @@ export class MenuCategoriesService {
   }
 
   async remove(id: string) {
-    await this.findOne(id, { id: '', email: '', role: Role.ADMIN });
-    return this.prisma.menuCategory.update({
+    const current = await this.prisma.menuCategory.findUnique({ where: { id } });
+    if (!current) {
+      throw new NotFoundException('Không tìm thấy danh mục');
+    }
+
+    const updated = await this.prisma.menuCategory.update({
       where: { id },
       data: { isActive: false },
     });
+    await this.invalidateCatalogCaches();
+    return updated;
   }
 }

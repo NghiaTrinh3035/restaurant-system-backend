@@ -1,5 +1,15 @@
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Injectable, Inject, NotFoundException, BadRequestException } from '@nestjs/common';
+import type Redis from 'ioredis';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { REDIS_CLIENT } from '../../../redis/redis.module';
+import {
+  CACHE_PREFIX,
+  CACHE_TTL,
+  buildStableCacheKey,
+  getCachedJson,
+  invalidateCacheByPrefix,
+  setCachedJson,
+} from '../../../redis/redis-cache.helper';
 import { CreateMenuItemDto } from '../dto/create-menu-item.dto';
 import { UpdateMenuItemDto } from '../dto/update-menu-item.dto';
 import { QueryMenuItemsDto } from '../dto/query-menu-items.dto';
@@ -9,7 +19,17 @@ import type { ICurrentUser } from '../../../core/common/interfaces/current-user.
 
 @Injectable()
 export class MenuItemsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+  ) {}
+
+  private async invalidateMenuCaches(): Promise<void> {
+    await Promise.all([
+      invalidateCacheByPrefix(this.redis, CACHE_PREFIX.MENU_ITEMS),
+      invalidateCacheByPrefix(this.redis, CACHE_PREFIX.PUBLIC_BRANCH_MENU),
+    ]);
+  }
 
   async create(dto: CreateMenuItemDto) {
     const category = await this.prisma.menuCategory.findUnique({
@@ -19,7 +39,7 @@ export class MenuItemsService {
       throw new BadRequestException('Danh mục món ăn không tồn tại.');
     }
 
-    return this.prisma.$transaction(async (tx) => {
+    const created = await this.prisma.$transaction(async (tx) => {
       const item = await tx.menuItem.create({
         data: {
           name: dto.name,
@@ -55,10 +75,34 @@ export class MenuItemsService {
 
       return item;
     });
+
+    await this.invalidateMenuCaches();
+    return created;
   }
 
   async findAll(query: QueryMenuItemsDto, user?: ICurrentUser) {
     const canViewInactive = user?.role === Role.ADMIN || user?.role === Role.STAFF;
+    const page = query.page;
+    const limit = query.limit;
+
+    const cacheKey = buildStableCacheKey(CACHE_PREFIX.MENU_ITEMS, {
+      scope: canViewInactive ? 'internal' : 'public',
+      includeInactive: query.includeInactive,
+      categoryId: query.categoryId,
+      isFeatured: query.isFeatured,
+      search: query.search?.trim().toLowerCase(),
+      page,
+      limit,
+    });
+
+    const cached = await getCachedJson<{ items: unknown[]; meta: PaginationMetaDto }>(
+      this.redis,
+      cacheKey,
+    );
+    if (cached) {
+      return cached;
+    }
+
     const where: Prisma.MenuItemWhereInput = {};
 
     if (!canViewInactive || !query.includeInactive) {
@@ -80,8 +124,6 @@ export class MenuItemsService {
       ];
     }
 
-    const page = query.page;
-    const limit = query.limit;
     const skip = (page - 1) * limit;
 
     const [items, totalItems] = await Promise.all([
@@ -101,15 +143,29 @@ export class MenuItemsService {
     ]);
 
     const meta = new PaginationMetaDto(page, limit, totalItems);
+    const result = { items, meta };
 
-    return {
-      items,
-      meta,
-    };
+    await setCachedJson(
+      this.redis,
+      cacheKey,
+      result,
+      CACHE_TTL.MENU_CATALOG_SECONDS,
+    );
+
+    return result;
   }
 
   async findOne(id: string, user?: ICurrentUser) {
     const canViewInactive = user?.role === Role.ADMIN || user?.role === Role.STAFF;
+    const cacheKey = `${CACHE_PREFIX.MENU_ITEMS}detail:${canViewInactive ? 'internal' : 'public'}:${id}`;
+    const cached = await getCachedJson<Awaited<ReturnType<PrismaService['menuItem']['findUnique']>>>(
+      this.redis,
+      cacheKey,
+    );
+    if (cached) {
+      return cached;
+    }
+
     const item = await this.prisma.menuItem.findUnique({
       where: { id },
       include: {
@@ -119,11 +175,22 @@ export class MenuItemsService {
     if (!item || (!canViewInactive && !item.isActive)) {
       throw new NotFoundException('Không tìm thấy món ăn.');
     }
+
+    await setCachedJson(
+      this.redis,
+      cacheKey,
+      item,
+      CACHE_TTL.MENU_CATALOG_SECONDS,
+    );
+
     return item;
   }
 
   async update(id: string, dto: UpdateMenuItemDto) {
-    await this.findOne(id, { id: '', email: '', role: Role.ADMIN });
+    const existing = await this.prisma.menuItem.findUnique({ where: { id } });
+    if (!existing) {
+      throw new NotFoundException('Không tìm thấy món ăn.');
+    }
 
     if (dto.categoryId) {
       const category = await this.prisma.menuCategory.findUnique({
@@ -149,20 +216,28 @@ export class MenuItemsService {
       data.category = { connect: { id: dto.categoryId } };
     }
 
-    return this.prisma.menuItem.update({
+    const updated = await this.prisma.menuItem.update({
       where: { id },
       data,
       include: {
         category: true,
       },
     });
+    await this.invalidateMenuCaches();
+    return updated;
   }
 
   async remove(id: string) {
-    await this.findOne(id, { id: '', email: '', role: Role.ADMIN });
-    return this.prisma.menuItem.update({
+    const existing = await this.prisma.menuItem.findUnique({ where: { id } });
+    if (!existing) {
+      throw new NotFoundException('Không tìm thấy món ăn.');
+    }
+
+    const updated = await this.prisma.menuItem.update({
       where: { id },
       data: { isActive: false },
     });
+    await this.invalidateMenuCaches();
+    return updated;
   }
 }

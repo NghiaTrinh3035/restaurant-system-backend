@@ -1,5 +1,15 @@
-import { Injectable, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
+import { Injectable, Inject, NotFoundException, ForbiddenException, BadRequestException } from '@nestjs/common';
+import type Redis from 'ioredis';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { REDIS_CLIENT } from '../../../redis/redis.module';
+import {
+  CACHE_PREFIX,
+  CACHE_TTL,
+  buildStableCacheKey,
+  getCachedJson,
+  invalidateCacheByPrefix,
+  setCachedJson,
+} from '../../../redis/redis-cache.helper';
 import {
   QueryBranchMenuDto,
   UpdateBranchMenuAvailabilityDto,
@@ -9,11 +19,21 @@ import {
 } from '../dto/branch-menu.dto';
 import type { ICurrentUser } from '../../../core/common/interfaces/current-user.interface';
 import { ApiResponseDto, PaginationMetaDto } from '../../../core/dto/api-response.dto';
-import { Prisma, Role } from '@prisma/client';
+import { Prisma, RestaurantBranchStatus, Role } from '@prisma/client';
 
 @Injectable()
 export class BranchMenuService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+  ) {}
+
+  private async invalidatePublicMenuCache(branchId?: string): Promise<void> {
+    const prefix = branchId
+      ? `${CACHE_PREFIX.PUBLIC_BRANCH_MENU}${branchId}:`
+      : CACHE_PREFIX.PUBLIC_BRANCH_MENU;
+    await invalidateCacheByPrefix(this.redis, prefix);
+  }
 
   private async validateBranchAccess(branchId: string, user: ICurrentUser) {
     const branch = await this.prisma.restaurantBranch.findUnique({
@@ -61,7 +81,7 @@ export class BranchMenuService {
       throw new NotFoundException('Món ăn này chưa được gán vào chi nhánh.');
     }
 
-    return this.prisma.branchMenuItem.update({
+    const updated = await this.prisma.branchMenuItem.update({
       where: {
         branchId_menuItemId: { branchId, menuItemId },
       },
@@ -72,6 +92,113 @@ export class BranchMenuService {
         },
       },
     });
+
+    await this.invalidatePublicMenuCache(branchId);
+    return updated;
+  }
+
+  async getPublicBranchMenu(branchId: string, query: QueryBranchMenuDto) {
+    const cacheKey = buildStableCacheKey(`${CACHE_PREFIX.PUBLIC_BRANCH_MENU}${branchId}:`, {
+      categoryId: query.categoryId,
+      search: query.search?.trim().toLowerCase(),
+      isAvailable: query.isAvailable,
+      page: query.page,
+      limit: query.limit,
+    });
+
+    const cached = await getCachedJson<ApiResponseDto<unknown>>(this.redis, cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    const branch = await this.prisma.restaurantBranch.findUnique({
+      where: { id: branchId },
+      select: {
+        id: true,
+        name: true,
+        address: true,
+        status: true,
+      },
+    });
+
+    if (!branch || branch.status !== RestaurantBranchStatus.ACTIVE) {
+      throw new NotFoundException('Không tìm thấy chi nhánh.');
+    }
+
+    const menuItemWhere: Prisma.MenuItemWhereInput = {
+      isActive: true,
+    };
+
+    if (query.categoryId) {
+      menuItemWhere.categoryId = query.categoryId;
+    }
+
+    if (query.search && query.search.trim()) {
+      const term = query.search.trim();
+      menuItemWhere.OR = [
+        { name: { contains: term, mode: 'insensitive' } },
+        { description: { contains: term, mode: 'insensitive' } },
+      ];
+    }
+
+    const where: Prisma.BranchMenuItemWhereInput = {
+      branchId,
+      isActive: true,
+      menuItem: menuItemWhere,
+    };
+
+    if (query.isAvailable !== undefined) {
+      where.isAvailable = query.isAvailable;
+    }
+
+    const page = query.page;
+    const limit = query.limit;
+    const skip = (page - 1) * limit;
+
+    const [items, totalItems] = await Promise.all([
+      this.prisma.branchMenuItem.findMany({
+        where,
+        skip,
+        take: limit,
+        include: {
+          menuItem: {
+            include: {
+              category: true,
+            },
+          },
+        },
+        orderBy: [
+          { menuItem: { category: { order: 'asc' } } },
+          { menuItem: { name: 'asc' } },
+        ],
+      }),
+      this.prisma.branchMenuItem.count({ where }),
+    ]);
+
+    const meta = new PaginationMetaDto(page, limit, totalItems);
+
+    const response = new ApiResponseDto(
+      true,
+      'Lấy danh sách thực đơn chi nhánh thành công.',
+      {
+        branch: {
+          id: branch.id,
+          name: branch.name,
+          address: branch.address,
+        },
+        items,
+      },
+      meta,
+    );
+
+    await setCachedJson(
+      this.redis,
+      cacheKey,
+      response,
+      CACHE_TTL.PUBLIC_BRANCH_MENU_SECONDS,
+    );
+
+    return response;
   }
 
   async getBranchMenu(branchId: string, query: QueryBranchMenuDto, user: ICurrentUser) {
@@ -222,6 +349,8 @@ export class BranchMenuService {
       data,
     });
 
+    await this.invalidatePublicMenuCache(branchId);
+
     return {
       updatedCount: result.count,
     };
@@ -254,6 +383,8 @@ export class BranchMenuService {
     if (user) {
       await this.validateBranchAccess(branchId, user);
     }
-    return this.syncBranchMenuInternal(branchId);
+    const result = await this.syncBranchMenuInternal(branchId);
+    await this.invalidatePublicMenuCache(branchId);
+    return result;
   }
 }

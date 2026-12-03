@@ -880,16 +880,15 @@ export class ReservationsService {
     }
 
     if (dto.status === ReservationStatus.SEATED && targetTableIds.length > 0) {
-      for (const tableId of targetTableIds) {
-        try {
-          await this.tablesService.updateTableStatus(
-            tableId,
-            { status: RestaurantTableStatus.OCCUPIED, note: `Khách ${reservation.customerName} đang dùng bữa` },
-            user,
-          );
-        } catch {
-          // Tiếp tục dù lỗi socket
-        }
+      try {
+        await this.tablesService.updateTablesStatusBatch(
+          reservation.branchId,
+          targetTableIds,
+          { status: RestaurantTableStatus.OCCUPIED, note: `Khách ${reservation.customerName} đang dùng bữa` },
+          user,
+        );
+      } catch {
+        // Tiếp tục dù lỗi đồng bộ bàn hoặc socket
       }
       if (primaryTableId) {
         try {
@@ -906,15 +905,16 @@ export class ReservationsService {
       } catch (err) {
         this.logger.error(`[DineIn] Không thể chốt hóa đơn cho đơn ${updated.reservationCode}:`, err);
       }
-      for (const tableId of targetTableIds) {
+      if (targetTableIds.length > 0) {
         try {
-          await this.tablesService.updateTableStatus(
-            tableId,
+          await this.tablesService.updateTablesStatusBatch(
+            reservation.branchId,
+            targetTableIds,
             { status: RestaurantTableStatus.DIRTY, note: `Khách vừa dùng bữa xong (${reservation.reservationCode})` },
             user,
           );
         } catch {
-          // Tiếp tục dù lỗi socket
+          // Tiếp tục dù lỗi đồng bộ bàn hoặc socket
         }
       }
     }
@@ -926,19 +926,15 @@ export class ReservationsService {
         this.logger.error(`[DineIn] Không thể hủy hóa đơn cho đơn ${updated.reservationCode}:`, err);
       }
       try {
-        const occupiedTables = await this.prisma.restaurantTable.findMany({
-          where: { id: { in: targetTableIds }, status: RestaurantTableStatus.OCCUPIED },
-          select: { id: true },
-        });
-        for (const t of occupiedTables) {
-          await this.tablesService.updateTableStatus(
-            t.id,
-            { status: RestaurantTableStatus.AVAILABLE, note: `Giải phóng bàn sau khi hủy đơn ${reservation.reservationCode}` },
-            user,
-          );
-        }
+        await this.tablesService.updateTablesStatusBatch(
+          reservation.branchId,
+          targetTableIds,
+          { status: RestaurantTableStatus.AVAILABLE, note: `Giải phóng bàn sau khi hủy đơn ${reservation.reservationCode}` },
+          user,
+          RestaurantTableStatus.OCCUPIED,
+        );
       } catch {
-        // Tiếp tục dù lỗi socket
+        // Tiếp tục dù lỗi đồng bộ bàn hoặc socket
       }
     }
 

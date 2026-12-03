@@ -40,6 +40,85 @@ export interface IStoredLock extends ITableLockInfo {
 const LOCK_PREFIX = 'table:lock';
 const OWNER_PREFIX = 'table:lock-owners';
 
+// Thực thi kiểm tra giới hạn MAX_RESERVATION_TABLES, nhả khóa khung giờ cũ và ghi/gia hạn khóa mới nguyên tử trong Redis.
+const LOCK_TABLE_LUA = `
+local targetKey = KEYS[1]
+local ownerSet = KEYS[2]
+local userId = ARGV[1]
+local payloadJson = ARGV[2]
+local ttlSeconds = tonumber(ARGV[3])
+local maxTables = tonumber(ARGV[4])
+local slotPrefix = ARGV[5]
+local slotSuffix = ARGV[6]
+
+local function parseOwner(raw)
+  local ok, decoded = pcall(cjson.decode, raw)
+  if ok and type(decoded) == 'table' then
+    return decoded.lockedBy
+  end
+  return nil
+end
+
+local function isSameSlotKey(key)
+  local prefixLen = #slotPrefix
+  local suffixLen = #slotSuffix
+  if #key <= prefixLen + suffixLen then
+    return false
+  end
+  return string.sub(key, 1, prefixLen) == slotPrefix and string.sub(key, -suffixLen) == slotSuffix
+end
+
+local existingTarget = redis.call('GET', targetKey)
+if existingTarget then
+  local existingOwner = parseOwner(existingTarget)
+  if existingOwner ~= userId then
+    return cjson.encode({ status = 'LOCKED_BY_OTHER', released = {} })
+  end
+end
+
+local members = redis.call('SMEMBERS', ownerSet)
+local sameSlotKeys = {}
+local released = {}
+local hasTargetInSameSlot = false
+
+for _, memberKey in ipairs(members) do
+  local raw = redis.call('GET', memberKey)
+  if not raw then
+    redis.call('SREM', ownerSet, memberKey)
+  else
+    local ownerId = parseOwner(raw)
+    if ownerId ~= userId then
+      redis.call('SREM', ownerSet, memberKey)
+    elseif isSameSlotKey(memberKey) then
+      table.insert(sameSlotKeys, memberKey)
+      if memberKey == targetKey then
+        hasTargetInSameSlot = true
+      end
+    else
+      redis.call('DEL', memberKey)
+      redis.call('SREM', ownerSet, memberKey)
+      table.insert(released, raw)
+    end
+  end
+end
+
+if not hasTargetInSameSlot and #sameSlotKeys >= maxTables then
+  return cjson.encode({ status = 'MAX_TABLES_REACHED', released = released })
+end
+
+redis.call('SET', targetKey, payloadJson, 'EX', ttlSeconds)
+redis.call('SADD', ownerSet, targetKey)
+redis.call('EXPIRE', ownerSet, ttlSeconds)
+
+for _, sameKey in ipairs(sameSlotKeys) do
+  if sameKey ~= targetKey then
+    redis.call('EXPIRE', sameKey, ttlSeconds)
+  end
+end
+
+return cjson.encode({ status = 'OK', released = released })
+`;
+
 @Injectable()
 export class TableLockService {
   constructor(
@@ -160,17 +239,12 @@ export class TableLockService {
     }
 
     const key = this.lockKey(slot);
-    const { sameSlotKeys, releasedLocks } = await this.reconcileUserLocksForSlot(user.id, slot);
-
-    if (!sameSlotKeys.includes(key) && sameSlotKeys.length >= MAX_RESERVATION_TABLES) {
-      return {
-        success: false,
-        reason: `Bạn chỉ có thể giữ tối đa ${MAX_RESERVATION_TABLES} bàn cùng lúc cho một đơn đặt bàn.`,
-        releasedLocks,
-      };
-    }
-
+    const ownerSet = this.ownerKey(user.id);
+    const slotPrefix = `${LOCK_PREFIX}:${slot.branchId}:`;
+    const slotSuffix = `:${slot.date}:${slot.time}`;
+    const nowIso = new Date().toISOString();
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+
     const lockPayload: ITableLockInfo = {
       tableId: slot.tableId,
       branchId: slot.branchId,
@@ -178,36 +252,59 @@ export class TableLockService {
       time: slot.time,
       lockedBy: user.id,
       userEmail: user.email,
-      lockedAt: new Date().toISOString(),
+      lockedAt: nowIso,
       expiresAt,
       tableNumber: table.tableNumber,
     };
 
-    // Atomic SET NX EX; nếu chính user đang giữ khóa này thì gia hạn
-    const acquired = await this.redisClient.set(key, JSON.stringify(lockPayload), 'EX', ttlSeconds, 'NX');
-    if (!acquired) {
-      const existing = this.parseLock(await this.redisClient.get(key));
-      if (existing?.lockedBy !== user.id) {
-        return { success: false, reason: 'Bàn này đang được giữ bởi khách hàng khác.', releasedLocks };
+    const rawLuaResult = await this.redisClient.eval(
+      LOCK_TABLE_LUA,
+      2,
+      key,
+      ownerSet,
+      user.id,
+      JSON.stringify(lockPayload),
+      String(ttlSeconds),
+      String(MAX_RESERVATION_TABLES),
+      slotPrefix,
+      slotSuffix,
+    );
+
+    let luaOutcome: { status: string; released?: string[] } = { status: 'ERR' };
+    try {
+      luaOutcome = JSON.parse(String(rawLuaResult)) as { status: string; released?: string[] };
+    } catch {
+      return { success: false, reason: 'Không thể giữ bàn vào lúc này, vui lòng thử lại.' };
+    }
+
+    const releasedLocks: ITableLockInfo[] = [];
+    for (const rawLock of luaOutcome.released || []) {
+      const parsed = this.parseLock(rawLock);
+      if (parsed) {
+        releasedLocks.push(parsed);
       }
-      await this.redisClient.set(key, JSON.stringify(lockPayload), 'EX', ttlSeconds);
+    }
+
+    if (luaOutcome.status === 'LOCKED_BY_OTHER') {
+      return {
+        success: false,
+        reason: 'Bàn này đang được giữ bởi khách hàng khác.',
+        releasedLocks,
+      };
+    }
+
+    if (luaOutcome.status === 'MAX_TABLES_REACHED') {
+      return {
+        success: false,
+        reason: `Bạn chỉ có thể giữ tối đa ${MAX_RESERVATION_TABLES} bàn cùng lúc cho một đơn đặt bàn.`,
+        releasedLocks,
+      };
     }
 
     // Chống race: người khác vừa giữ cùng bàn ở khung giờ chồng lấn
     if (await this.hasBlockingLock(slot, user.id, duration)) {
-      await this.redisClient.del(key);
+      await this.deleteLock(key, user.id);
       return { success: false, reason: 'Bàn này vừa được khách hàng khác giữ.', releasedLocks };
-    }
-
-    const ownerSet = this.ownerKey(user.id);
-    await this.redisClient.sadd(ownerSet, key);
-    await this.redisClient.expire(ownerSet, ttlSeconds);
-
-    // Đồng bộ thời gian hết hạn cho các bàn cùng khung giờ mà khách đang giữ
-    for (const existingKey of sameSlotKeys) {
-      if (existingKey !== key) {
-        await this.redisClient.expire(existingKey, ttlSeconds);
-      }
     }
 
     return { success: true, lockInfo: lockPayload, releasedLocks };
@@ -332,45 +429,6 @@ export class TableLockService {
     await this.redisClient.srem(this.ownerKey(ownerId), key);
   }
 
-  private async reconcileUserLocksForSlot(
-    userId: string,
-    targetSlot: ITableSlot,
-  ): Promise<{ sameSlotKeys: string[]; releasedLocks: ITableLockInfo[] }> {
-    const ownerSet = this.ownerKey(userId);
-    const keys = await this.redisClient.smembers(ownerSet);
-    if (keys.length === 0) {
-      return { sameSlotKeys: [], releasedLocks: [] };
-    }
-
-    const raws = await this.redisClient.mget(keys);
-    const sameSlotKeys: string[] = [];
-    const releasedLocks: ITableLockInfo[] = [];
-
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i];
-      const info = this.parseLock(raws[i]);
-      if (!info || info.lockedBy !== userId) {
-        await this.redisClient.srem(ownerSet, key);
-        continue;
-      }
-
-      const sameSlot =
-        info.branchId === targetSlot.branchId &&
-        info.date === targetSlot.date &&
-        info.time === targetSlot.time;
-
-      if (sameSlot) {
-        sameSlotKeys.push(key);
-      } else {
-        await this.redisClient.del(key);
-        await this.redisClient.srem(ownerSet, key);
-        releasedLocks.push(info);
-      }
-    }
-
-    return { sameSlotKeys, releasedLocks };
-  }
-
   private async hasBlockingLock(slot: ITableSlot, userId: string, duration: number): Promise<boolean> {
     const startMins = timeStringToMinutes(slot.time);
     const locks = await this.getLocksOnDate(slot.branchId, slot.date, slot.tableId);
@@ -398,15 +456,22 @@ export class TableLockService {
 
     if (keys.length === 0) return [];
 
-    const [values, ttls] = await Promise.all([
+    const ttlPipeline = this.redisClient.pipeline();
+    keys.forEach((k) => ttlPipeline.ttl(k));
+    const [values, ttlResults] = await Promise.all([
       this.redisClient.mget(keys),
-      Promise.all(keys.map((k) => this.redisClient.ttl(k))),
+      ttlPipeline.exec(),
     ]);
 
     const locks: IStoredLock[] = [];
     values.forEach((raw, i) => {
       const parsed = this.parseLock(raw);
-      if (parsed && ttls[i] > 0) locks.push({ ...parsed, ttl: ttls[i] });
+      const ttlEntry = ttlResults?.[i];
+      const ttl =
+        ttlEntry && !ttlEntry[0] && typeof ttlEntry[1] === 'number'
+          ? ttlEntry[1]
+          : -1;
+      if (parsed && ttl > 0) locks.push({ ...parsed, ttl });
     });
     return locks;
   }

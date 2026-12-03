@@ -62,5 +62,6 @@ model Notification {
 
   @@index([userId, readAt, createdAt])
   @@index([userId, category, createdAt])
+  @@index([createdAt])
   @@map("notifications")
 }
