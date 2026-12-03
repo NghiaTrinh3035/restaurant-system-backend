@@ -1,8 +1,13 @@
-import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Inject, Injectable, Logger, Optional, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import type Redis from 'ioredis';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { REDIS_CLIENT } from 'src/redis/redis.module';
+import { acquireRedisLock } from 'src/redis/redis-cache.helper';
 
 const RETENTION_INTERVAL_MS = 6 * 60 * 60 * 1000; // Mỗi 6 giờ dọn 1 lần
+const RETENTION_LOCK_KEY = 'notifications:retention:lock';
+const RETENTION_LOCK_TTL_MS = 5 * 60_000;
 const READ_RETENTION_DAYS = 30;
 const UNREAD_RETENTION_DAYS = 90;
 
@@ -14,6 +19,7 @@ export class NotificationRetentionService implements OnModuleInit, OnModuleDestr
   constructor(
     private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
+    @Optional() @Inject(REDIS_CLIENT) private readonly redis?: Redis,
   ) {}
 
   onModuleInit(): void {
@@ -35,6 +41,15 @@ export class NotificationRetentionService implements OnModuleInit, OnModuleDestr
 
   async cleanupOldNotifications(): Promise<number> {
     try {
+      const acquired = await acquireRedisLock(
+        this.redis,
+        RETENTION_LOCK_KEY,
+        RETENTION_LOCK_TTL_MS,
+      );
+      if (!acquired) {
+        return 0;
+      }
+
       const now = Date.now();
       const readCutoff = new Date(now - READ_RETENTION_DAYS * 86_400_000);
       const unreadCutoff = new Date(now - UNREAD_RETENTION_DAYS * 86_400_000);

@@ -1,3 +1,4 @@
+import type Redis from 'ioredis';
 import { RestaurantTableStatus } from '@prisma/client';
 import {
   getReservationTableIds,
@@ -150,4 +151,38 @@ export function mapTablesWithRealtimeMeta<
       isReserved: !!nextRes,
     };
   });
+}
+
+export async function syncTablesStatusInRedis(
+  redisClient: Redis,
+  branchId: string,
+  tableIds: string[],
+  status: RestaurantTableStatus,
+): Promise<number | null> {
+  if (tableIds.length === 0) return null;
+
+  const nowTs = Date.now().toString();
+  const dirtySince = status === RestaurantTableStatus.DIRTY ? Number(nowTs) : null;
+  const pipeline = redisClient.pipeline();
+
+  if (status === RestaurantTableStatus.DIRTY) {
+    for (const id of tableIds) {
+      pipeline.hset(`table:dirty-times:${branchId}`, id, nowTs);
+    }
+    pipeline.srem(`table:dirty-alerted:${branchId}`, ...tableIds);
+  } else {
+    pipeline.hdel(`table:dirty-times:${branchId}`, ...tableIds);
+    pipeline.srem(`table:dirty-alerted:${branchId}`, ...tableIds);
+  }
+
+  if (status === RestaurantTableStatus.OCCUPIED) {
+    for (const id of tableIds) {
+      pipeline.hset(`table:occupied-times:${branchId}`, id, nowTs);
+    }
+  } else {
+    pipeline.hdel(`table:occupied-times:${branchId}`, ...tableIds);
+  }
+
+  await pipeline.exec();
+  return dirtySince;
 }

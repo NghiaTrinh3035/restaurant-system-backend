@@ -1,10 +1,22 @@
 import {
   Injectable,
+  Inject,
   NotFoundException,
   ForbiddenException,
   BadRequestException,
 } from '@nestjs/common';
+import type Redis from 'ioredis';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { REDIS_CLIENT } from 'src/redis/redis.module';
+import {
+  CACHE_PREFIX,
+  CACHE_TTL,
+  buildStableCacheKey,
+  getCachedJson,
+  invalidateCacheByPrefix,
+  invalidateCacheKeys,
+  setCachedJson,
+} from 'src/redis/redis-cache.helper';
 import { CreateRestaurantBranchDto } from '../dto/create-restaurant-branch.dto';
 import { UpdateRestaurantBranchDto } from '../dto/update-restaurant-branch.dto';
 import { QueryRestaurantBranchDto } from '../dto/query-restaurant-branch.dto';
@@ -14,9 +26,35 @@ import { RestaurantBranch, RestaurantBranchStatus, Prisma, Role } from '@prisma/
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
 import { enrichBranchWithStatus } from '../helpers/branch-calculator.helper';
 
+type BranchWithHoursAndLocation = Prisma.RestaurantBranchGetPayload<{
+  include: {
+    province: true;
+    ward: true;
+    operatingHours: true;
+  };
+}>;
+
+export interface OperatingHoursResponse {
+  branchId: string;
+  branchName: string;
+  openingTime: string | null;
+  closingTime: string | null;
+  slotDurationMinutes: number;
+  dailyHours: Array<{
+    branchId: string;
+    dayOfWeek: number;
+    openTime: string;
+    closeTime: string;
+    isOpen: boolean;
+  }>;
+}
+
 @Injectable()
 export class RestaurantBranchService {
-  constructor(private readonly prismaService: PrismaService) {}
+  constructor(
+    private readonly prismaService: PrismaService,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+  ) {}
 
   private validateTimeRange(open: string, close: string, label: string) {
     if (open >= close) {
@@ -24,20 +62,69 @@ export class RestaurantBranchService {
     }
   }
 
+  private async invalidateBranchCaches(branchId?: string): Promise<void> {
+    const tasks: Array<Promise<void>> = [
+      invalidateCacheByPrefix(this.redis, CACHE_PREFIX.BRANCHES),
+    ];
+    if (branchId) {
+      tasks.push(invalidateCacheKeys(this.redis, [`${CACHE_PREFIX.BRANCH_HOURS}${branchId}`]));
+      tasks.push(invalidateCacheByPrefix(this.redis, `${CACHE_PREFIX.PUBLIC_BRANCH_MENU}${branchId}:`));
+    } else {
+      tasks.push(invalidateCacheByPrefix(this.redis, CACHE_PREFIX.BRANCH_HOURS));
+      tasks.push(invalidateCacheByPrefix(this.redis, CACHE_PREFIX.PUBLIC_BRANCH_MENU));
+    }
+    await Promise.all(tasks);
+  }
+
+  private async assertStaffBranchAccessIfNeeded(
+    branchId: string,
+    user?: ICurrentUser,
+  ): Promise<void> {
+    if (!user || user.role !== Role.STAFF) {
+      return;
+    }
+
+    const staffBranchId =
+      user.branchId !== undefined
+        ? user.branchId
+        : (
+            await this.prismaService.user.findUnique({
+              where: { id: user.id },
+              select: { branchId: true },
+            })
+          )?.branchId;
+
+    if (!staffBranchId || staffBranchId !== branchId) {
+      throw new ForbiddenException('Bạn không có quyền quản lý thông tin của chi nhánh này.');
+    }
+  }
+
   async getRestaurantBranch(id: string) {
-    const restaurantBranch = await this.prismaService.restaurantBranch.findUnique({
-      where: { id },
-      include: {
-        province: true,
-        ward: true,
-        operatingHours: {
-          orderBy: { dayOfWeek: 'asc' },
-        },
-      },
-    });
+    const cacheKey = `${CACHE_PREFIX.BRANCHES}detail:${id}`;
+    let restaurantBranch = await getCachedJson<BranchWithHoursAndLocation>(this.redis, cacheKey);
 
     if (!restaurantBranch) {
-      throw new NotFoundException('Restaurant branch not found');
+      restaurantBranch = await this.prismaService.restaurantBranch.findUnique({
+        where: { id },
+        include: {
+          province: true,
+          ward: true,
+          operatingHours: {
+            orderBy: { dayOfWeek: 'asc' },
+          },
+        },
+      });
+
+      if (!restaurantBranch) {
+        throw new NotFoundException('Restaurant branch not found');
+      }
+
+      await setCachedJson(
+        this.redis,
+        cacheKey,
+        restaurantBranch,
+        CACHE_TTL.BRANCH_LIST_SECONDS,
+      );
     }
 
     return enrichBranchWithStatus(restaurantBranch);
@@ -72,17 +159,37 @@ export class RestaurantBranchService {
       (query?.lat !== undefined && query?.lng !== undefined);
 
     if (hasDynamicFilterOrSort) {
-      const allBranches = await this.prismaService.restaurantBranch.findMany({
-        where,
-        orderBy: { name: 'asc' },
-        include: {
-          province: true,
-          ward: true,
-          operatingHours: {
-            orderBy: { dayOfWeek: 'asc' },
-          },
-        },
+      const rawCacheKey = buildStableCacheKey(`${CACHE_PREFIX.BRANCHES}raw:`, {
+        status: query?.status,
+        provinceCode: query?.provinceCode,
+        wardCode: query?.wardCode,
+        search: query?.search?.trim().toLowerCase(),
       });
+
+      let allBranches = await getCachedJson<BranchWithHoursAndLocation[]>(
+        this.redis,
+        rawCacheKey,
+      );
+
+      if (!allBranches) {
+        allBranches = await this.prismaService.restaurantBranch.findMany({
+          where,
+          orderBy: { name: 'asc' },
+          include: {
+            province: true,
+            ward: true,
+            operatingHours: {
+              orderBy: { dayOfWeek: 'asc' },
+            },
+          },
+        });
+        await setCachedJson(
+          this.redis,
+          rawCacheKey,
+          allBranches,
+          CACHE_TTL.BRANCH_LIST_SECONDS,
+        );
+      }
 
       let enriched = allBranches.map((b) =>
         enrichBranchWithStatus(b, query?.lat, query?.lng),
@@ -120,17 +227,24 @@ export class RestaurantBranchService {
         !query.provinceCode &&
         !query.wardCode)
     ) {
-      const branches = await this.prismaService.restaurantBranch.findMany({
-        where,
-        orderBy: { name: 'asc' },
-        include: {
-          province: true,
-          ward: true,
-          operatingHours: {
-            orderBy: { dayOfWeek: 'asc' },
+      const allKey = `${CACHE_PREFIX.BRANCHES}raw:all`;
+      let branches = await getCachedJson<BranchWithHoursAndLocation[]>(this.redis, allKey);
+
+      if (!branches) {
+        branches = await this.prismaService.restaurantBranch.findMany({
+          where,
+          orderBy: { name: 'asc' },
+          include: {
+            province: true,
+            ward: true,
+            operatingHours: {
+              orderBy: { dayOfWeek: 'asc' },
+            },
           },
-        },
-      });
+        });
+        await setCachedJson(this.redis, allKey, branches, CACHE_TTL.BRANCH_LIST_SECONDS);
+      }
+
       return branches.map((b) => enrichBranchWithStatus(b));
     }
 
@@ -138,22 +252,52 @@ export class RestaurantBranchService {
     const limit = query.limit || 10;
     const skip = (page - 1) * limit;
 
-    const [items, totalItems] = await Promise.all([
-      this.prismaService.restaurantBranch.findMany({
-        where,
-        skip,
-        take: limit,
-        orderBy: { name: 'asc' },
-        include: {
-          province: true,
-          ward: true,
-          operatingHours: {
-            orderBy: { dayOfWeek: 'asc' },
+    const pageCacheKey = buildStableCacheKey(`${CACHE_PREFIX.BRANCHES}page:`, {
+      status: query.status,
+      provinceCode: query.provinceCode,
+      wardCode: query.wardCode,
+      search: query.search?.trim().toLowerCase(),
+      page,
+      limit,
+    });
+
+    const cachedPage = await getCachedJson<{
+      items: BranchWithHoursAndLocation[];
+      totalItems: number;
+    }>(this.redis, pageCacheKey);
+
+    let items: BranchWithHoursAndLocation[];
+    let totalItems: number;
+
+    if (cachedPage) {
+      items = cachedPage.items;
+      totalItems = cachedPage.totalItems;
+    } else {
+      const [dbItems, dbTotal] = await Promise.all([
+        this.prismaService.restaurantBranch.findMany({
+          where,
+          skip,
+          take: limit,
+          orderBy: { name: 'asc' },
+          include: {
+            province: true,
+            ward: true,
+            operatingHours: {
+              orderBy: { dayOfWeek: 'asc' },
+            },
           },
-        },
-      }),
-      this.prismaService.restaurantBranch.count({ where }),
-    ]);
+        }),
+        this.prismaService.restaurantBranch.count({ where }),
+      ]);
+      items = dbItems;
+      totalItems = dbTotal;
+      await setCachedJson(
+        this.redis,
+        pageCacheKey,
+        { items, totalItems },
+        CACHE_TTL.BRANCH_LIST_SECONDS,
+      );
+    }
 
     return {
       items: items.map((b) => enrichBranchWithStatus(b)),
@@ -163,21 +307,63 @@ export class RestaurantBranchService {
 
   async createRestaurantBranch(dto: CreateRestaurantBranchDto): Promise<RestaurantBranch> {
     const { address, ...rest } = dto;
-    return this.prismaService.restaurantBranch.create({
-      data: {
-        ...rest,
-        provinceCode: address.provinceCode,
-        wardCode: address.wardCode,
-        streetAddress: address.detail,
-      },
+    const branch = await this.prismaService.$transaction(async (tx) => {
+      const createdBranch = await tx.restaurantBranch.create({
+        data: {
+          ...rest,
+          provinceCode: address.provinceCode,
+          wardCode: address.wardCode,
+          streetAddress: address.detail,
+        },
+      });
+
+      const defaultHours: Prisma.BranchOperatingHoursCreateManyInput[] = [];
+      for (let day = 0; day <= 6; day++) {
+        defaultHours.push({
+          branchId: createdBranch.id,
+          dayOfWeek: day,
+          openTime: createdBranch.openingTime || '08:00',
+          closeTime: createdBranch.closingTime || '22:00',
+          isOpen: true,
+        });
+      }
+
+      await tx.branchOperatingHours.createMany({
+        data: defaultHours,
+        skipDuplicates: true,
+      });
+
+      const activeMenuItems = await tx.menuItem.findMany({
+        where: { isActive: true },
+        select: { id: true },
+      });
+      if (activeMenuItems.length > 0) {
+        await tx.branchMenuItem.createMany({
+          data: activeMenuItems.map((item) => ({
+            branchId: createdBranch.id,
+            menuItemId: item.id,
+            isAvailable: true,
+            isActive: true,
+          })),
+          skipDuplicates: true,
+        });
+      }
+
+      return createdBranch;
     });
+
+    await this.invalidateBranchCaches(branch.id);
+    return branch;
   }
 
   async updateRestaurantBranch(
     id: string,
     dto: UpdateRestaurantBranchDto,
   ): Promise<RestaurantBranch> {
-    await this.getRestaurantBranch(id);
+    const existing = await this.prismaService.restaurantBranch.findUnique({ where: { id } });
+    if (!existing) {
+      throw new NotFoundException('Restaurant branch not found');
+    }
 
     const { address, ...rest } = dto;
     const dataToUpdate: Prisma.RestaurantBranchUpdateInput = { ...rest };
@@ -187,34 +373,65 @@ export class RestaurantBranchService {
       dataToUpdate.streetAddress = address.detail;
     }
 
-    return this.prismaService.restaurantBranch.update({
+    const updated = await this.prismaService.restaurantBranch.update({
       where: { id },
       data: dataToUpdate,
     });
+
+    await this.invalidateBranchCaches(id);
+    return updated;
   }
 
   async deleteRestaurantBranch(id: string): Promise<RestaurantBranch> {
-    await this.getRestaurantBranch(id);
+    const existing = await this.prismaService.restaurantBranch.findUnique({ where: { id } });
+    if (!existing) {
+      throw new NotFoundException('Restaurant branch not found');
+    }
 
-    return this.prismaService.restaurantBranch.update({
+    const updated = await this.prismaService.restaurantBranch.update({
       where: { id },
       data: {
         status: RestaurantBranchStatus.INACTIVE,
       },
     });
+
+    await this.invalidateBranchCaches(id);
+    return updated;
   }
 
   async getProvinces() {
-    return this.prismaService.province.findMany({
+    const cacheKey = `${CACHE_PREFIX.LOCATIONS}provinces`;
+    const cached = await getCachedJson<Awaited<ReturnType<PrismaService['province']['findMany']>>>(
+      this.redis,
+      cacheKey,
+    );
+    if (cached) {
+      return cached;
+    }
+
+    const provinces = await this.prismaService.province.findMany({
       orderBy: { name: 'asc' },
     });
+    await setCachedJson(this.redis, cacheKey, provinces, CACHE_TTL.LOCATIONS_SECONDS);
+    return provinces;
   }
 
   async getWardsByProvince(provinceCode: string) {
-    return this.prismaService.ward.findMany({
+    const cacheKey = `${CACHE_PREFIX.LOCATIONS}wards:${provinceCode}`;
+    const cached = await getCachedJson<Awaited<ReturnType<PrismaService['ward']['findMany']>>>(
+      this.redis,
+      cacheKey,
+    );
+    if (cached) {
+      return cached;
+    }
+
+    const wards = await this.prismaService.ward.findMany({
       where: { provinceCode },
       orderBy: { name: 'asc' },
     });
+    await setCachedJson(this.redis, cacheKey, wards, CACHE_TTL.LOCATIONS_SECONDS);
+    return wards;
   }
 
   async validateBranchAccess(branchId: string, user?: ICurrentUser) {
@@ -226,27 +443,19 @@ export class RestaurantBranchService {
       throw new NotFoundException('Không tìm thấy chi nhánh.');
     }
 
-    if (user && user.role === Role.STAFF) {
-      const staffBranchId =
-        user.branchId !== undefined
-          ? user.branchId
-          : (
-              await this.prismaService.user.findUnique({
-                where: { id: user.id },
-                select: { branchId: true },
-              })
-            )?.branchId;
-
-      if (!staffBranchId || staffBranchId !== branchId) {
-        throw new ForbiddenException('Bạn không có quyền quản lý thông tin của chi nhánh này.');
-      }
-    }
+    await this.assertStaffBranchAccessIfNeeded(branchId, user);
 
     return branch;
   }
 
-  async getOperatingHours(branchId: string, user?: ICurrentUser) {
-    const branch = await this.validateBranchAccess(branchId, user);
+  async getOperatingHours(branchId: string, user?: ICurrentUser): Promise<OperatingHoursResponse> {
+    await this.assertStaffBranchAccessIfNeeded(branchId, user);
+
+    const cacheKey = `${CACHE_PREFIX.BRANCH_HOURS}${branchId}`;
+    const cached = await getCachedJson<OperatingHoursResponse>(this.redis, cacheKey);
+    if (cached) {
+      return cached;
+    }
 
     const fullBranch = await this.prismaService.restaurantBranch.findUnique({
       where: { id: branchId },
@@ -257,44 +466,41 @@ export class RestaurantBranchService {
       },
     });
 
-    let hours = fullBranch?.operatingHours || [];
-    if (hours.length < 7) {
-      const existingDays = new Set(hours.map((h) => h.dayOfWeek));
-      const toCreate: Prisma.BranchOperatingHoursCreateManyInput[] = [];
+    if (!fullBranch) {
+      throw new NotFoundException('Không tìm thấy chi nhánh.');
+    }
 
-      for (let day = 0; day <= 6; day++) {
-        if (!existingDays.has(day)) {
-          toCreate.push({
-            branchId,
-            dayOfWeek: day,
-            openTime: branch.openingTime || '08:00',
-            closeTime: branch.closingTime || '22:00',
-            isOpen: true,
-          });
-        }
-      }
-
-      if (toCreate.length > 0) {
-        await this.prismaService.branchOperatingHours.createMany({
-          data: toCreate,
-          skipDuplicates: true,
-        });
-
-        hours = await this.prismaService.branchOperatingHours.findMany({
-          where: { branchId },
-          orderBy: { dayOfWeek: 'asc' },
+    // Dựng giờ mở cửa mặc định trong bộ nhớ nếu chi nhánh cũ chưa được seed đủ 7 ngày (không ghi DB trên GET).
+    const existingHoursByDay = new Map(
+      fullBranch.operatingHours.map((h) => [h.dayOfWeek, h]),
+    );
+    const dailyHours: OperatingHoursResponse['dailyHours'] = [];
+    for (let day = 0; day <= 6; day++) {
+      const existing = existingHoursByDay.get(day);
+      if (existing) {
+        dailyHours.push(existing);
+      } else {
+        dailyHours.push({
+          branchId,
+          dayOfWeek: day,
+          openTime: fullBranch.openingTime || '08:00',
+          closeTime: fullBranch.closingTime || '22:00',
+          isOpen: true,
         });
       }
     }
 
-    return {
-      branchId: branch.id,
-      branchName: branch.name,
-      openingTime: branch.openingTime,
-      closingTime: branch.closingTime,
-      slotDurationMinutes: branch.slotDurationMinutes,
-      dailyHours: hours,
+    const result: OperatingHoursResponse = {
+      branchId: fullBranch.id,
+      branchName: fullBranch.name,
+      openingTime: fullBranch.openingTime,
+      closingTime: fullBranch.closingTime,
+      slotDurationMinutes: fullBranch.slotDurationMinutes,
+      dailyHours,
     };
+
+    await setCachedJson(this.redis, cacheKey, result, CACHE_TTL.BRANCH_HOURS_SECONDS);
+    return result;
   }
 
   async updateOperatingHours(
@@ -355,6 +561,7 @@ export class RestaurantBranchService {
       }
     });
 
+    await this.invalidateBranchCaches(branchId);
     return this.getOperatingHours(branchId);
   }
 

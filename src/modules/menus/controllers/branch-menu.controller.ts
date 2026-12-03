@@ -43,12 +43,7 @@ export class BranchMenuController {
     @Param('branchId', ParseUUIDPipe) branchId: string,
     @Query() query: QueryBranchMenuDto,
   ) {
-    query.isActive = true;
-    return this.branchMenuService.getBranchMenu(branchId, query, {
-      id: '',
-      email: '',
-      role: Role.USER,
-    });
+    return this.branchMenuService.getPublicBranchMenu(branchId, query);
   }
 
   @Get()

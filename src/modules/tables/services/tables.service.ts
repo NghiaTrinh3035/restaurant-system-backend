@@ -10,13 +10,13 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { REDIS_CLIENT } from 'src/redis/redis.module';
+import { acquireRedisLock } from 'src/redis/redis-cache.helper';
 import Redis from 'ioredis';
 import { TablesGateway } from 'src/gateway/tables.gateway';
 import { NotificationsService } from 'src/modules/notifications/services/notifications.service';
 import { TableLockService } from './table-lock.service';
 import {
   getLocalNow,
-  getReservationTableIds,
   timeStringToMinutes,
   toDateOnly,
 } from 'src/modules/reservations/helpers/reservation.helper';
@@ -24,7 +24,12 @@ import {
   buildNextReservationMap,
   buildTableTurnoverSummary,
   mapTablesWithRealtimeMeta,
+  syncTablesStatusInRedis,
 } from '../helpers/table-realtime.helper';
+import {
+  runCheckDirtyTableOverdues,
+  runExpireUnpaidReservations,
+} from '../helpers/table-maintenance.helper';
 import { CreateRestaurantTableDto } from '../dto/restaurant-table.dto';
 import { CreateTableTypeDto } from '../dto/table-type.dto';
 import { UpdateRestaurantTableDto } from '../dto/update-restaurant-table.dto';
@@ -35,12 +40,10 @@ import { QueryRestaurantTableDto } from '../dto/query-restaurant-table.dto';
 import { UpdateTableStatusDto } from '../dto/update-table-status.dto';
 import { BulkCleanTablesDto } from '../dto/bulk-clean-tables.dto';
 import { ConfigService } from '@nestjs/config';
-import { PaymentPurpose, PaymentStatus, Prisma, ReservationStatus, RestaurantTableStatus } from '@prisma/client';
+import { Prisma, ReservationStatus, RestaurantTableStatus } from '@prisma/client';
 import { PaginationMetaDto } from 'src/core/dto/api-response.dto';
 import { assertBranchAccess, resolveScopedBranchId } from 'src/core/common/helpers/branch-access.helper';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
-
-const DEFAULT_TABLE_DIRTY_ALERT_MINUTES = 15;
 
 @Injectable()
 export class TablesService implements OnModuleInit, OnModuleDestroy {
@@ -48,6 +51,7 @@ export class TablesService implements OnModuleInit, OnModuleDestroy {
   // Giữ khóa gần trọn chu kỳ 60s để các instance lệch nhịp không quét DB lặp lại
   private static readonly AUTO_EXPIRE_LOCK_TTL_MS = 55 * 1000;
   private static readonly AUTO_EXPIRE_LOCK_KEY = 'tables:auto-expire:interval-lock';
+  private static readonly TURNOVER_EXPIRE_COOLDOWN_MS = 30 * 1000;
 
   private readonly logger = new Logger(TablesService.name);
   private autoExpireInterval?: NodeJS.Timeout;
@@ -87,8 +91,20 @@ export class TablesService implements OnModuleInit, OnModuleDestroy {
       );
       if (!acquired) return;
       await this.checkAndAutoExpireSeatedTables();
-      await this.expireUnpaidReservations();
-      await this.checkDirtyTableOverdues();
+      await runExpireUnpaidReservations({
+        prisma: this.prisma,
+        redisClient: this.redisClient,
+        tablesGateway: this.tablesGateway,
+        notificationsService: this.notificationsService,
+        tableLockService: this.tableLockService,
+        configService: this.configService,
+      });
+      await runCheckDirtyTableOverdues({
+        prisma: this.prisma,
+        redisClient: this.redisClient,
+        notificationsService: this.notificationsService,
+        configService: this.configService,
+      });
     } catch (err) {
       this.logger.warn(
         `Auto-expire seated tables failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -466,21 +482,12 @@ status: dto.status,
       },
     });
 
-    let dirtySince: number | null = null;
-    if (dto.status === RestaurantTableStatus.DIRTY) {
-      dirtySince = Date.now();
-      await this.redisClient.hset(`table:dirty-times:${table.branchId}`, table.id, dirtySince.toString());
-      await this.redisClient.srem(`table:dirty-alerted:${table.branchId}`, table.id);
-    } else {
-      await this.redisClient.hdel(`table:dirty-times:${table.branchId}`, table.id);
-      await this.redisClient.srem(`table:dirty-alerted:${table.branchId}`, table.id);
-    }
-
-    if (dto.status === RestaurantTableStatus.OCCUPIED) {
-      await this.redisClient.hset(`table:occupied-times:${table.branchId}`, table.id, Date.now().toString());
-    } else {
-      await this.redisClient.hdel(`table:occupied-times:${table.branchId}`, table.id);
-    }
+    const dirtySince = await syncTablesStatusInRedis(
+      this.redisClient,
+      table.branchId,
+      [table.id],
+      dto.status,
+    );
 
     const result = { ...updated, dirtySince };
 
@@ -493,15 +500,95 @@ status: dto.status,
     return result;
   }
 
+  async updateTablesStatusBatch(
+    branchId: string,
+    tableIds: string[],
+    dto: UpdateTableStatusDto,
+    user?: ICurrentUser,
+    onlyCurrentStatus?: RestaurantTableStatus,
+  ): Promise<number> {
+    assertBranchAccess(user, branchId, 'Bạn không có quyền quản lý bàn của chi nhánh này.');
+
+    const uniqueIds = Array.from(new Set(tableIds.filter(Boolean)));
+    if (uniqueIds.length === 0) {
+      return 0;
+    }
+
+    const updatedTables = await this.prisma.$transaction(async (tx) => {
+      const targetTables = await tx.restaurantTable.findMany({
+        where: {
+          id: { in: uniqueIds },
+          branchId,
+          ...(onlyCurrentStatus ? { status: onlyCurrentStatus } : {}),
+        },
+        select: { id: true, tableNumber: true },
+      });
+
+      if (targetTables.length === 0) {
+        return [];
+      }
+
+      const targetIds = targetTables.map((t) => t.id);
+      const dataToUpdate: Prisma.RestaurantTableUpdateManyMutationInput = {
+        status: dto.status,
+      };
+      if (dto.note !== undefined) {
+        dataToUpdate.note = dto.note;
+      }
+
+      await tx.restaurantTable.updateMany({
+        where: { id: { in: targetIds } },
+        data: dataToUpdate,
+      });
+
+      return targetTables;
+    });
+
+    if (updatedTables.length === 0) {
+      return 0;
+    }
+
+    const targetIds = updatedTables.map((t) => t.id);
+    const dirtySince = await syncTablesStatusInRedis(
+      this.redisClient,
+      branchId,
+      targetIds,
+      dto.status,
+    );
+
+    try {
+      for (const table of updatedTables) {
+        this.tablesGateway?.notifyTableStatusChanged(branchId, {
+          id: table.id,
+          tableId: table.id,
+          tableNumber: table.tableNumber,
+          status: dto.status,
+          dirtySince,
+        });
+      }
+    } catch {
+      // Bỏ qua lỗi phát sóng socket nếu có
+    }
+
+    return targetIds.length;
+  }
+
   async getTableTurnoverStats(branchId: string, user?: ICurrentUser) {
     assertBranchAccess(user, branchId, 'Bạn không có quyền truy cập thông tin chi nhánh này.');
 
-    // Tự động kiểm tra các bàn quá thời gian dùng bữa để chuyển DIRTY trước khi trả về thống kê
-    await this.checkAndAutoExpireSeatedTables().catch((err) => {
-      this.logger.warn(
-        `Auto-expire during turnover stats failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    });
+    // Chỉ quét tự động hết hạn bàn theo chu kỳ khóa Redis cho từng chi nhánh để tránh quá tải DB trên GET
+    const shouldRunAutoExpire = await acquireRedisLock(
+      this.redisClient,
+      `tables:auto-expire:turnover:${branchId}`,
+      TablesService.TURNOVER_EXPIRE_COOLDOWN_MS,
+    );
+    if (shouldRunAutoExpire) {
+      await this.checkAndAutoExpireSeatedTables(branchId).catch((err) => {
+        this.logger.warn(
+          `Auto-expire during turnover stats failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    }
 
     const now = getLocalNow();
     const [tables, dirtyTimes, todayReservations, locks] = await Promise.all([
@@ -604,12 +691,13 @@ status: dto.status,
    * Tự động quét và chuyển trạng thái các bàn đang OCCUPIED có khách SEATED đã dùng bữa quá thời lượng slot
    * sang trạng thái DIRTY (Cần dọn dẹp), đồng thời hoàn thành đơn đặt bàn (COMPLETED).
    */
-  async checkAndAutoExpireSeatedTables(): Promise<void> {
+  async checkAndAutoExpireSeatedTables(branchId?: string): Promise<void> {
     const now = getLocalNow();
     const today = toDateOnly(now.date);
 
     const seatedReservations = await this.prisma.reservation.findMany({
       where: {
+        ...(branchId ? { branchId } : {}),
         reservationDate: today,
         status: ReservationStatus.SEATED,
         OR: [{ tableId: { not: null } }, { reservationTables: { some: {} } }],
@@ -618,6 +706,8 @@ status: dto.status,
         table: true,
         reservationTables: { include: { table: true } },
       },
+      orderBy: { reservationTime: 'asc' },
+      take: 200,
     });
 
     for (const res of seatedReservations) {
@@ -705,159 +795,6 @@ status: dto.status,
     }
   }
 
-  /**
-   * Hủy các giao dịch cọc và đơn AWAITING_PAYMENT quá hạn thanh toán (mặc định 15 phút), giải phóng khóa giữ bàn.
-   */
-  async expireUnpaidReservations(): Promise<void> {
-    const now = new Date();
-    const expiredPayments = await this.prisma.paymentTransaction.findMany({
-      where: {
-        status: PaymentStatus.PENDING,
-        purpose: PaymentPurpose.RESERVATION_DEPOSIT,
-        expiresAt: { lte: now },
-        reservationId: { not: null },
-      },
-      include: {
-        reservation: {
-          select: {
-            id: true,
-            reservationCode: true,
-            userId: true,
-            branchId: true,
-            status: true,
-            tableId: true,
-            reservationDate: true,
-            reservationTime: true,
-            reservationTables: { select: { tableId: true } },
-          },
-        },
-      },
-    });
-
-    for (const payment of expiredPayments) {
-      await this.prisma.$transaction(async (tx) => {
-        await tx.paymentTransaction.updateMany({
-          where: { id: payment.id, status: PaymentStatus.PENDING },
-          data: { status: PaymentStatus.EXPIRED },
-        });
-        if (payment.reservationId) {
-          await tx.reservation.updateMany({
-            where: {
-              id: payment.reservationId,
-              status: ReservationStatus.AWAITING_PAYMENT,
-            },
-            data: {
-              status: ReservationStatus.CANCELLED,
-              cancelledReason: 'Quá thời gian thanh toán tiền cọc.',
-            },
-          });
-        }
-      });
-
-      if (payment.reservation && payment.reservation.status === ReservationStatus.AWAITING_PAYMENT) {
-        const tableIds = getReservationTableIds(payment.reservation);
-        if (tableIds.length > 0) {
-          const dateStr = payment.reservation.reservationDate.toISOString().slice(0, 10);
-          await this.tableLockService.releaseSlotLocksByIds(
-            payment.reservation.branchId,
-            tableIds,
-            dateStr,
-            payment.reservation.reservationTime,
-          );
-          try {
-            this.tablesGateway?.notifyTablesReleased({
-              branchId: payment.reservation.branchId,
-              tableIds,
-              date: dateStr,
-              time: payment.reservation.reservationTime,
-            });
-          } catch {
-            // Bỏ qua lỗi socket
-          }
-        }
-
-        if (payment.reservation.userId) {
-          this.notificationsService
-            .onReservationDepositExpired({
-              userId: payment.reservation.userId,
-              reservationId: payment.reservation.id,
-              reservationCode: payment.reservation.reservationCode,
-              branchId: payment.reservation.branchId,
-            })
-            .catch(() => {});
-        }
-      }
-    }
-
-    // Dọn các đơn AWAITING_PAYMENT mồ côi quá 20 phút chưa gắn giao dịch đang chờ
-    const orphanCutoff = new Date(Date.now() - 20 * 60 * 1000);
-    await this.prisma.reservation.updateMany({
-      where: {
-        status: ReservationStatus.AWAITING_PAYMENT,
-        createdAt: { lte: orphanCutoff },
-      },
-      data: {
-        status: ReservationStatus.CANCELLED,
-        cancelledReason: 'Quá thời gian giữ chỗ chờ thanh toán.',
-      },
-    });
-  }
-
-  /**
-   * Cảnh báo cho Staff khi bàn ở trạng thái DIRTY (Cần dọn dẹp) quá lâu (mặc định 15 phút).
-   */
-  async checkDirtyTableOverdues(): Promise<void> {
-    const configuredMinutes = this.configService.get<number>('TABLE_DIRTY_ALERT_MINUTES');
-    const thresholdMinutes =
-      configuredMinutes !== undefined && Number.isFinite(configuredMinutes) && configuredMinutes > 0
-        ? configuredMinutes
-        : DEFAULT_TABLE_DIRTY_ALERT_MINUTES;
-    const thresholdMs = thresholdMinutes * 60 * 1000;
-    const nowMs = Date.now();
-
-    const dirtyTables = await this.prisma.restaurantTable.findMany({
-      where: {
-        status: RestaurantTableStatus.DIRTY,
-        isActive: true,
-      },
-      select: {
-        id: true,
-        branchId: true,
-        tableNumber: true,
-      },
-    });
-
-    if (dirtyTables.length === 0) return;
-
-    const branchIds = Array.from(new Set(dirtyTables.map((t) => t.branchId)));
-    for (const branchId of branchIds) {
-      const dirtyMap = await this.redisClient.hgetall(`table:dirty-times:${branchId}`);
-      const alertedSet = await this.redisClient.smembers(`table:dirty-alerted:${branchId}`);
-      const alerted = new Set(alertedSet);
-
-      const branchDirtyTables = dirtyTables.filter((t) => t.branchId === branchId);
-      for (const tbl of branchDirtyTables) {
-        if (alerted.has(tbl.id)) continue;
-        const sinceRaw = dirtyMap[tbl.id];
-        const sinceMs = sinceRaw ? Number(sinceRaw) : 0;
-        if (!sinceMs || nowMs - sinceMs < thresholdMs) continue;
-
-        const added = await this.redisClient.sadd(`table:dirty-alerted:${branchId}`, tbl.id);
-        await this.redisClient.expire(`table:dirty-alerted:${branchId}`, 86400);
-        if (added === 1) {
-          this.notificationsService
-            .onTableDirtyOverdue({
-              branchId,
-              tableId: tbl.id,
-              tableNumber: tbl.tableNumber,
-              minutesDirty: Math.floor((nowMs - sinceMs) / 60000),
-            })
-            .catch(() => {});
-        }
-      }
-    }
-  }
-
   async bulkCleanTables(
     branchId: string,
     dto: BulkCleanTablesDto,
@@ -899,10 +836,12 @@ status: dto.status,
       },
     });
 
-    if (targetIds.length > 0) {
-      await this.redisClient.hdel(`table:dirty-times:${branchId}`, ...targetIds);
-      await this.redisClient.srem(`table:dirty-alerted:${branchId}`, ...targetIds);
-    }
+    await syncTablesStatusInRedis(
+      this.redisClient,
+      branchId,
+      targetIds,
+      RestaurantTableStatus.AVAILABLE,
+    );
 
     try {
       for (const table of targetTables) {

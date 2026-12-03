@@ -12,6 +12,7 @@ import {
 } from 'src/modules/reservations/helpers/reservation.helper';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { REDIS_CLIENT } from 'src/redis/redis.module';
+import { mergeNotificationPreferences } from '../dtos/notification-preferences.dto';
 import { NotificationsService } from './notifications.service';
 import { isWithinReminderWindow } from './reservation-reminder.service';
 
@@ -134,8 +135,10 @@ export class PickupReminderService implements OnModuleInit, OnModuleDestroy {
       include: {
         branch: true,
         items: { include: { menuItem: true } },
-        user: { select: { email: true, fullName: true } },
+        user: { select: { email: true, fullName: true, notificationPreferences: true } },
       },
+      orderBy: [{ pickupDate: 'asc' }, { pickupTime: 'asc' }],
+      take: 200,
     });
 
     let reminded = 0;
@@ -169,10 +172,10 @@ export class PickupReminderService implements OnModuleInit, OnModuleDestroy {
       }
 
       const recipientEmail = order.customerEmail || order.user?.email;
-      const emailAllowed = await this.notificationsService.isEmailCategoryEnabled(
-        order.userId,
-        'pickup',
-      );
+      const emailAllowed =
+        order.userId && order.user
+          ? mergeNotificationPreferences(order.user.notificationPreferences).email.pickup
+          : true;
       if (recipientEmail && emailAllowed) {
         const dateStr = toDateString(order.pickupDate);
         this.mailService
@@ -208,6 +211,8 @@ export class PickupReminderService implements OnModuleInit, OnModuleDestroy {
         branch: true,
         items: { include: { menuItem: true } },
       },
+      orderBy: [{ pickupDate: 'asc' }, { pickupTime: 'asc' }],
+      take: 200,
     });
 
     let overdueAlerted = 0;

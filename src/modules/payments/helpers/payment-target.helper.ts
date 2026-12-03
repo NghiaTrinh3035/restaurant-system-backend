@@ -6,6 +6,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import {
+  PaymentProvider,
   PaymentPurpose,
   PaymentStatus,
   PickupOrderStatus,
@@ -13,9 +14,13 @@ import {
   Role,
 } from '@prisma/client';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
+import type { MailService } from 'src/mail/mail.service';
+import type { NotificationsService } from 'src/modules/notifications/services/notifications.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import {
+  RESERVATION_BILL_INCLUDE,
   RESERVATION_INVOICES_BILL_INCLUDE,
+  buildReservationInvoiceMailPayload,
   computeReservationBillBreakdown,
 } from 'src/modules/reservations/helpers/reservation-bill.helper';
 import { CreatePaymentDto } from '../dto/create-payment.dto';
@@ -265,4 +270,59 @@ async function resolveReservationTarget(
     reservationId: reservation.id,
     pickupOrderId: null,
   };
+}
+
+export async function sendReservationSettlementInvoiceEmail(params: {
+  prisma: PrismaService;
+  mailService: MailService;
+  notificationsService: NotificationsService;
+  reservationId: string;
+  transactionCode: string;
+  provider: PaymentProvider;
+  settlementAmount: number;
+}): Promise<void> {
+  const {
+    prisma,
+    mailService,
+    notificationsService,
+    reservationId,
+    transactionCode,
+    provider,
+    settlementAmount,
+  } = params;
+
+  const reservation = await prisma.reservation.findUnique({
+    where: { id: reservationId },
+    include: RESERVATION_BILL_INCLUDE,
+  });
+
+  if (!reservation) return;
+  const recipientEmail = reservation.customerEmail || reservation.user?.email;
+  if (!recipientEmail) return;
+
+  const emailAllowed = await notificationsService.isEmailCategoryEnabled(
+    reservation.userId,
+    'reservation',
+  );
+  if (!emailAllowed) return;
+
+  const breakdown = computeReservationBillBreakdown(reservation);
+
+  await mailService.sendReservationInvoiceEmail(
+    recipientEmail,
+    buildReservationInvoiceMailPayload({
+      customerName: reservation.customerName,
+      reservationCode: reservation.reservationCode,
+      reservationDate: reservation.reservationDate,
+      reservationTime: reservation.reservationTime,
+      branch: reservation.branch,
+      table: reservation.table,
+      items: breakdown.items,
+      totalFoodAmount: breakdown.totalFoodAmount,
+      depositAmount: breakdown.depositAmount,
+      settlementAmount,
+      provider,
+      transactionCode,
+    }),
+  );
 }

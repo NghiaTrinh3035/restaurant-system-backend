@@ -1,5 +1,5 @@
 import { Inject, Injectable, Logger, NotFoundException, forwardRef } from '@nestjs/common';
-import { Role } from '@prisma/client';
+import { Prisma, Role } from '@prisma/client';
 import * as crypto from 'crypto';
 import type Redis from 'ioredis';
 import { PaginationMetaDto } from 'src/core/dto/api-response.dto';
@@ -149,31 +149,29 @@ export class NotificationsService {
       return [];
     }
 
-    const createdList = await Promise.all(
-      allowedUserIds.map(async (userId) => {
-        try {
-          const record = await this.prisma.notification.create({
-            data: {
-              userId,
-              branchId: payload.branchId ?? null,
-              type: payload.type,
-              category: payload.category,
-              title: payload.title,
-              body: payload.body,
-              link: payload.link ?? null,
-              data: payload.data,
-            },
-          });
-          this.tablesGateway.notifyUser(userId, record);
-          return record;
-        } catch (err) {
-          this.logger.error(`[Notification] Không thể tạo thông báo cho user ${userId}:`, err);
-          return null;
-        }
-      }),
-    );
+    try {
+      const createdList = await this.prisma.notification.createManyAndReturn({
+        data: allowedUserIds.map((userId) => ({
+          userId,
+          branchId: payload.branchId ?? null,
+          type: payload.type,
+          category: payload.category,
+          title: payload.title,
+          body: payload.body,
+          link: payload.link ?? null,
+          data: payload.data,
+        })),
+      });
 
-    return createdList.filter((item) => item !== null);
+      for (const record of createdList) {
+        this.tablesGateway.notifyUser(record.userId, record);
+      }
+
+      return createdList;
+    } catch (err) {
+      this.logger.error('[Notification] Không thể tạo thông báo hàng loạt:', err);
+      return [];
+    }
   }
 
   /**
@@ -782,7 +780,7 @@ export class NotificationsService {
 
     await this.prisma.user.update({
       where: { id: userId },
-      data: { notificationPreferences: next as unknown as Record<string, any> },
+      data: { notificationPreferences: next as unknown as Prisma.InputJsonObject },
     });
 
     return next;
