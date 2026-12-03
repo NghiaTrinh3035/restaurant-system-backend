@@ -55,13 +55,7 @@ export class AuthController {
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response
   ) {
-    const forwardedFor = req.headers['x-forwarded-for'];
-    const clientIp =
-      typeof forwardedFor === 'string'
-        ? forwardedFor.split(',')[0].trim()
-        : Array.isArray(forwardedFor)
-          ? forwardedFor[0]
-          : req.ip;
+    const clientIp = req.ip;
     const userAgent =
       typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : undefined;
 
@@ -71,6 +65,7 @@ export class AuthController {
   }
 
   @Public()
+  @Throttle({ default: { limit: 20, ttl: 60000 } }) // Giới hạn 20 lần xoay vòng token / 1 phút
   @ResponseMessage('Cấp lại token thành công')
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
@@ -78,7 +73,8 @@ export class AuthController {
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response
   ) {
-    const oldRefreshToken = req.cookies?.refreshToken;
+    const cookies = req.cookies as Record<string, unknown> | undefined;
+    const oldRefreshToken = typeof cookies?.refreshToken === 'string' ? cookies.refreshToken : '';
     const result = await this.authService.refreshToken(oldRefreshToken);
     this.authCookieService.setAuthCookies(res, result.accessToken, result.refreshToken);
     return { user: result.user };
@@ -118,10 +114,19 @@ export class AuthController {
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response
   ) {
-    const oldRefreshToken = req.cookies?.refreshToken;
-    if (oldRefreshToken) {
-      await this.authService.revokeToken(oldRefreshToken);
-    }
+    const cookies = req.cookies as Record<string, unknown> | undefined;
+    const oldRefreshToken =
+      typeof cookies?.refreshToken === 'string' ? cookies.refreshToken : undefined;
+    const authHeader = req.headers.authorization;
+    const bearerToken =
+      typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : undefined;
+    const cookieAccessToken =
+      typeof cookies?.accessToken === 'string' ? cookies.accessToken : undefined;
+    const accessToken = bearerToken || cookieAccessToken;
+
+    await this.authService.logout(oldRefreshToken, accessToken);
 
     this.authCookieService.clearAuthCookies(res);
     return null;
@@ -130,7 +135,7 @@ export class AuthController {
   @Public()
   @Get('google')
   @UseGuards(GoogleAuthGuard)
-  async googleAuth(@Req() req: Request) {
+  async googleAuth() {
     // Guard sẽ chuyển hướng sang trang đăng nhập Google
   }
 

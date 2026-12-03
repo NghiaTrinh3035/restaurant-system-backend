@@ -1,4 +1,4 @@
-import { ReservationStatus } from '@prisma/client';
+import { PaymentStatus, Prisma, ReservationStatus } from '@prisma/client';
 
 /** Múi giờ vận hành của nhà hàng (mọi so sánh ngày/giờ đặt bàn đều theo giờ Việt Nam) */
 export const RESERVATION_TIMEZONE = 'Asia/Ho_Chi_Minh';
@@ -14,6 +14,44 @@ export const ACTIVE_RESERVATION_STATUSES: ReservationStatus[] = [
   ReservationStatus.CONFIRMED,
   ReservationStatus.SEATED,
 ];
+
+/** Chuyển trạng thái hợp lệ cho quản lý đặt bàn */
+export const VALID_RESERVATION_TRANSITIONS: Record<ReservationStatus, ReservationStatus[]> = {
+  [ReservationStatus.AWAITING_PAYMENT]: [ReservationStatus.CANCELLED],
+  [ReservationStatus.PENDING]: [
+    ReservationStatus.CONFIRMED,
+    ReservationStatus.SEATED,
+    ReservationStatus.CANCELLED,
+    ReservationStatus.NO_SHOW,
+  ],
+  [ReservationStatus.CONFIRMED]: [
+    ReservationStatus.SEATED,
+    ReservationStatus.CANCELLED,
+    ReservationStatus.NO_SHOW,
+  ],
+  [ReservationStatus.SEATED]: [ReservationStatus.COMPLETED, ReservationStatus.CANCELLED],
+  [ReservationStatus.COMPLETED]: [],
+  [ReservationStatus.CANCELLED]: [],
+  [ReservationStatus.NO_SHOW]: [],
+};
+
+/** Giữ bàn cho cả đơn đã đặt lẫn đơn đang chờ thanh toán cọc chưa hết hạn */
+export function buildActiveReservationWhere(now = new Date()): Prisma.ReservationWhereInput {
+  return {
+    OR: [
+      { status: { in: ACTIVE_RESERVATION_STATUSES } },
+      {
+        status: ReservationStatus.AWAITING_PAYMENT,
+        payments: {
+          some: {
+            status: PaymentStatus.PENDING,
+            expiresAt: { gt: now },
+          },
+        },
+      },
+    ],
+  };
+}
 
 export const MAX_RESERVATION_TABLES = 5;
 

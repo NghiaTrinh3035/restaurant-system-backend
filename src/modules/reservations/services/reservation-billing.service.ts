@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   Logger,
@@ -20,8 +21,9 @@ import { TablesGateway } from 'src/gateway/tables.gateway';
 import { PaymentsService } from 'src/modules/payments/services/payments.service';
 import { generateTransactionCode } from 'src/modules/payments/helpers/payment-crypto.helper';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
+import { assertBranchAccess } from 'src/core/common/helpers/branch-access.helper';
 import { SettleBillDto } from '../dto/settle-bill.dto';
-import { getReservationTableIds } from '../helpers/reservation.helper';
+import { ACTIVE_RESERVATION_STATUSES, getReservationTableIds } from '../helpers/reservation.helper';
 import {
   RESERVATION_BILL_INCLUDE,
   buildReservationInvoiceMailPayload,
@@ -59,9 +61,19 @@ export class ReservationBillingService {
       throw new NotFoundException('Không tìm thấy thông tin đặt bàn.');
     }
 
-    if (user && user.role === Role.USER && reservation.userId && reservation.userId !== user.id) {
+    if (!user || user.role === Role.KITCHEN) {
       throw new ForbiddenException('Bạn không có quyền truy cập hóa đơn đặt bàn này.');
     }
+
+    if (user.role === Role.USER && reservation.userId !== user.id) {
+      throw new ForbiddenException('Bạn không có quyền truy cập hóa đơn đặt bàn này.');
+    }
+
+    assertBranchAccess(
+      user,
+      reservation.branchId,
+      'Bạn chỉ có quyền truy cập hóa đơn đặt bàn thuộc chi nhánh của mình.',
+    );
 
     const breakdown = computeReservationBillBreakdown(reservation);
 
@@ -94,19 +106,18 @@ export class ReservationBillingService {
   ) {
     const reservation = await this.reservationsService.getReservationById(id, user);
 
-    if (user.role === Role.STAFF && user.branchId && reservation.branchId !== user.branchId) {
-      throw new ForbiddenException('Bạn chỉ có quyền quyết toán hóa đơn thuộc chi nhánh của mình.');
-    }
+    assertBranchAccess(
+      user,
+      reservation.branchId,
+      'Bạn chỉ có quyền quyết toán hóa đơn thuộc chi nhánh của mình.',
+    );
 
     if (reservation.status === ReservationStatus.COMPLETED) {
       throw new BadRequestException('Hóa đơn đặt bàn này đã được quyết toán hoàn tất trước đó.');
     }
 
-    if (
-      reservation.status === ReservationStatus.CANCELLED ||
-      reservation.status === ReservationStatus.NO_SHOW
-    ) {
-      throw new BadRequestException('Đơn đặt bàn đã hủy hoặc vắng mặt, không thể quyết toán hóa đơn.');
+    if (!ACTIVE_RESERVATION_STATUSES.includes(reservation.status)) {
+      throw new BadRequestException('Đơn đặt bàn không ở trạng thái hợp lệ để quyết toán hóa đơn.');
     }
 
     const bill = await this.getReservationBill(reservation.id, user);
@@ -131,54 +142,87 @@ export class ReservationBillingService {
     const now = new Date();
     const settledTableIds = getReservationTableIds(reservation);
 
-    const { completedReservation, closedInvoices } = await this.prisma.$transaction(async (tx) => {
-      if (bill.remainingAmount > 0) {
-        await tx.paymentTransaction.create({
-          data: {
-            transactionCode,
-            provider: PaymentProvider.CASH,
-            purpose: PaymentPurpose.RESERVATION_SETTLEMENT,
-            status: PaymentStatus.SUCCESS,
-            amount: bill.remainingAmount,
-            reservationId: reservation.id,
-            userId: reservation.userId ? reservation.userId : null,
-            paidAt: now,
-            expiresAt: now,
-          },
-        });
-      }
+    let completedReservation: Prisma.ReservationGetPayload<Record<string, never>>;
+    let closedInvoices: Awaited<ReturnType<typeof closeReservationInvoicesInTx>>;
+    try {
+      const txResult = await this.prisma.$transaction(
+        async (tx) => {
+          const claim = await tx.reservation.updateMany({
+            where: {
+              id: reservation.id,
+              status: { in: ACTIVE_RESERVATION_STATUSES },
+            },
+            data: { status: ReservationStatus.COMPLETED },
+          });
+          if (claim.count !== 1) {
+            throw new ConflictException('Đơn đặt bàn vừa được quyết toán hoặc thay đổi trạng thái.');
+          }
 
-      const updatedReservation = await tx.reservation.update({
-        where: { id: reservation.id },
-        data: { status: ReservationStatus.COMPLETED },
-      });
+          const lockedReservation = await tx.reservation.findUnique({
+            where: { id: reservation.id },
+            include: RESERVATION_BILL_INCLUDE,
+          });
+          if (!lockedReservation) {
+            throw new NotFoundException('Không tìm thấy thông tin đặt bàn.');
+          }
+          const lockedBill = computeReservationBillBreakdown(lockedReservation);
 
-      if (settledTableIds.length > 0) {
-        await tx.restaurantTable.updateMany({
-          where: { id: { in: settledTableIds } },
-          data: { status: RestaurantTableStatus.DIRTY },
-        });
-      }
+          if (lockedBill.remainingAmount > 0) {
+            await tx.paymentTransaction.create({
+              data: {
+                transactionCode,
+                provider: PaymentProvider.CASH,
+                purpose: PaymentPurpose.RESERVATION_SETTLEMENT,
+                status: PaymentStatus.SUCCESS,
+                amount: lockedBill.remainingAmount,
+                reservationId: reservation.id,
+                userId: reservation.userId ? reservation.userId : null,
+                paidAt: now,
+                expiresAt: now,
+              },
+            });
+          }
 
-      const closedList = await closeReservationInvoicesInTx(
-        tx,
-        reservation.id,
-        'CASH',
-        now,
-        bill.totalFoodAmount,
+          await tx.paymentTransaction.updateMany({
+            where: { reservationId: reservation.id, status: PaymentStatus.PENDING },
+            data: { status: PaymentStatus.EXPIRED },
+          });
+
+          if (settledTableIds.length > 0) {
+            await tx.restaurantTable.updateMany({
+              where: { id: { in: settledTableIds } },
+              data: { status: RestaurantTableStatus.DIRTY },
+            });
+          }
+
+          const closedList = await closeReservationInvoicesInTx(
+            tx,
+            reservation.id,
+            'CASH',
+            now,
+            lockedBill.totalFoodAmount,
+          );
+
+          return { completedReservation: lockedReservation, closedInvoices: closedList };
+        },
+        {
+          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+          maxWait: 10000,
+          timeout: 15000,
+        },
       );
-
-      return { completedReservation: updatedReservation, closedInvoices: closedList };
-    });
+      completedReservation = txResult.completedReservation;
+      closedInvoices = txResult.closedInvoices;
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2034') {
+        throw new ConflictException('Hóa đơn đang được xử lý đồng thời, vui lòng thử lại.');
+      }
+      throw err;
+    }
 
     const updatedBill = await this.getReservationBill(reservation.id, user);
 
     try {
-      this.tablesGateway.server?.to(`branch:${reservation.branchId}`).emit('reservation:statusChanged', {
-        id: reservation.id,
-        status: ReservationStatus.COMPLETED,
-      });
-
       this.tablesGateway.notifyReservationUpdated(reservation.branchId, completedReservation);
 
       for (const tableId of settledTableIds) {

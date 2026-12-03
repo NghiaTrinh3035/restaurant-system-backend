@@ -1,8 +1,10 @@
 import {
+  ArrayMaxSize,
+  ArrayMinSize,
   IsArray,
   IsDateString,
   IsEmail,
-  IsEnum,
+  IsIn,
   IsInt,
   IsNotEmpty,
   IsOptional,
@@ -12,7 +14,6 @@ import {
   Max,
   Min,
   ValidateNested,
-  ArrayMinSize,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
@@ -75,11 +76,13 @@ export class CreatePickupOrderDto {
 
   @ApiPropertyOptional({
     description: 'Cổng thanh toán trực tuyến (MOMO, SEPAY)',
-    enum: PaymentProvider,
+    enum: [PaymentProvider.MOMO, PaymentProvider.SEPAY],
     example: PaymentProvider.MOMO,
   })
   @IsOptional()
-  @IsEnum(PaymentProvider, { message: 'Cổng thanh toán phải là MOMO hoặc SEPAY' })
+  @IsIn([PaymentProvider.MOMO, PaymentProvider.SEPAY], {
+    message: 'Cổng thanh toán phải là MOMO hoặc SEPAY',
+  })
   paymentProvider?: PaymentProvider;
 
   @ApiProperty({ description: 'Danh sách món ăn đặt trước', type: [PickupOrderItemDto] })
@@ -87,5 +90,6 @@ export class CreatePickupOrderDto {
   @ValidateNested({ each: true })
   @Type(() => PickupOrderItemDto)
   @ArrayMinSize(1, { message: 'Đơn hàng mang về phải có ít nhất 1 món ăn' })
+  @ArrayMaxSize(50, { message: 'Đơn hàng mang về tối đa 50 món mỗi lần đặt' })
   items: PickupOrderItemDto[];
 }

@@ -1,11 +1,44 @@
-import { Inject, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, Logger } from '@nestjs/common';
 import * as crypto from 'crypto';
 import Redis from 'ioredis';
 import { REDIS_CLIENT } from 'src/redis/redis.module';
 import { OtpType } from '../enums/otp-type.enum';
 
-const OTP_TTL_SECONDS = 5 * 60; // 5 phút
-const MAX_OTP_ATTEMPTS = 5; // Tối đa 5 lần nhập sai trước khi khóa mã OTP
+const OTP_TTL_SECONDS = 5 * 60;
+const OTP_COOLDOWN_SECONDS = 60;
+const MAX_OTP_ATTEMPTS = 5;
+
+// Kiểm tra và vô hiệu hóa OTP nguyên tử tránh race condition khi nhiều request gửi đồng thời
+const VERIFY_OTP_LUA = `
+local otpKey = KEYS[1]
+local attemptsKey = KEYS[2]
+local submittedOtp = ARGV[1]
+local maxAttempts = tonumber(ARGV[2])
+local ttlSeconds = tonumber(ARGV[3])
+
+local attempts = tonumber(redis.call('GET', attemptsKey) or '0')
+if attempts >= maxAttempts then
+  redis.call('DEL', otpKey, attemptsKey)
+  return 0
+end
+
+local storedOtp = redis.call('GET', otpKey)
+if not storedOtp then
+  return 0
+end
+
+if storedOtp == submittedOtp then
+  redis.call('DEL', otpKey, attemptsKey)
+  return 1
+end
+
+local nextAttempts = redis.call('INCR', attemptsKey)
+redis.call('EXPIRE', attemptsKey, ttlSeconds)
+if nextAttempts >= maxAttempts then
+  redis.call('DEL', otpKey)
+end
+return 0
+`;
 
 @Injectable()
 export class OtpService {
@@ -15,84 +48,74 @@ export class OtpService {
     @Inject(REDIS_CLIENT) private readonly redisClient: Redis,
   ) {}
 
-  // 1. Hàm tạo key động dựa trên Enum
   private getRedisKey(email: string, type: OtpType): string {
     return `otp:${type.toLowerCase()}:${email}`;
   }
 
-  // 1.1 Hàm tạo key đếm số lần nhập sai
   private getAttemptsKey(email: string, type: OtpType): string {
     return `otp_attempts:${type.toLowerCase()}:${email}`;
   }
 
-  // 2. Hàm sinh OTP và tự động lưu vào Redis
-  async generateAndSaveOtp(email: string, type: OtpType): Promise<string> {
-    // Sinh OTP ngẫu nhiên an toàn bằng crypto (6 chữ số từ 100000 đến 999999)
+  private getCooldownKey(email: string, type: OtpType): string {
+    return `otp_cooldown:${type.toLowerCase()}:${email}`;
+  }
+
+  private async enforceAndSetCooldown(email: string, type: OtpType): Promise<void> {
+    const cooldownKey = this.getCooldownKey(email, type);
+    const remaining = await this.redisClient.ttl(cooldownKey);
+    if (remaining > 0) {
+      throw new BadRequestException(
+        `Vui lòng chờ ${remaining} giây trước khi yêu cầu gửi lại mã OTP.`,
+      );
+    }
+    await this.redisClient.set(cooldownKey, '1', 'EX', OTP_COOLDOWN_SECONDS);
+  }
+
+  async generateAndSaveOtp(email: string, type: OtpType, resetAttempts = true): Promise<string> {
+    await this.enforceAndSetCooldown(email, type);
+
     const otp = crypto.randomInt(100000, 1000000).toString();
     const redisKey = this.getRedisKey(email, type);
     const attemptsKey = this.getAttemptsKey(email, type);
-    
-    // Lưu vào Redis với TTL = 300 giây (5 phút)
-    await this.redisClient.set(redisKey, otp, 'EX', OTP_TTL_SECONDS);
-    // Xóa bộ đếm nhập sai cũ nếu có
-    await this.redisClient.del(attemptsKey);
 
-    this.logger.log(`OTP generated securely for ${email} (TTL: ${OTP_TTL_SECONDS}s)`); 
+    await this.redisClient.set(redisKey, otp, 'EX', OTP_TTL_SECONDS);
+    if (resetAttempts) {
+      await this.redisClient.del(attemptsKey);
+    }
+
+    this.logger.log(`OTP generated securely for ${email} (TTL: ${OTP_TTL_SECONDS}s)`);
     return otp;
   }
 
-  // 3. Hàm kiểm tra tính hợp lệ của OTP kèm chống brute-force
   async verifyOtp(email: string, otp: string, type: OtpType): Promise<boolean> {
     const redisKey = this.getRedisKey(email, type);
     const attemptsKey = this.getAttemptsKey(email, type);
 
-    // Kiểm tra số lần nhập sai trước đó
-    const attempts = await this.redisClient.get(attemptsKey);
-    if (attempts && parseInt(attempts, 10) >= MAX_OTP_ATTEMPTS) {
-      this.logger.warn(`OTP brute-force attempt exceeded for ${email}. Invalidating OTP.`);
-      await this.redisClient.del(redisKey);
-      await this.redisClient.del(attemptsKey);
-      return false;
-    }
+    const result = await this.redisClient.eval(
+      VERIFY_OTP_LUA,
+      2,
+      redisKey,
+      attemptsKey,
+      otp,
+      String(MAX_OTP_ATTEMPTS),
+      String(OTP_TTL_SECONDS),
+    );
 
-    const storedOtp = await this.redisClient.get(redisKey);
-
-    if (storedOtp && storedOtp === otp) {
-      // Xóa OTP và bộ đếm sau khi xác thực thành công
-      await this.redisClient.del(redisKey);
-      await this.redisClient.del(attemptsKey);
-      return true;
-    }
-
-    // Tăng số lần thử sai
-    const currentAttempts = await this.redisClient.incr(attemptsKey);
-    await this.redisClient.expire(attemptsKey, OTP_TTL_SECONDS);
-
-    if (currentAttempts >= MAX_OTP_ATTEMPTS) {
-      this.logger.warn(`Max OTP attempts reached for ${email}. Key invalidated.`);
-      await this.redisClient.del(redisKey);
-    }
-
-    return false;
+    return Number(result) === 1;
   }
 
-  // 4. Hàm xóa OTP cũ (Dùng cho tính năng Resend OTP)
   async clearOtp(email: string, type: OtpType): Promise<void> {
     const redisKey = this.getRedisKey(email, type);
-    const attemptsKey = this.getAttemptsKey(email, type);
-
     await this.redisClient.del(redisKey);
-    await this.redisClient.del(attemptsKey);
     this.logger.log(`OTP cleared for ${email}`);
   }
 
-  // 5. Hàm gửi lại OTP
   async resendOtp(email: string, type: OtpType): Promise<string> {
     await this.clearOtp(email, type);
-    return this.generateAndSaveOtp(email, type);
+    // Giữ nguyên bộ đếm nhập sai trên cùng chu kỳ TTL khi resend để chống reset giới hạn brute-force
+    return this.generateAndSaveOtp(email, type, false);
   }
 
-  // 6. Hàm kiểm tra key OTP có tồn tại trong Redis không (bất kể giá trị).
   async hasOtp(email: string, type: OtpType): Promise<boolean> {
     const redisKey = this.getRedisKey(email, type);
     const exists = await this.redisClient.exists(redisKey);

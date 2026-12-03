@@ -5,6 +5,7 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
@@ -88,7 +89,7 @@ export class UsersController {
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Admin cập nhật thông tin hoặc điều chuyển chi nhánh nhân viên' })
   async updateStaff(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() body: UpdateStaffDto,
   ) {
     return this.usersService.updateStaff(id, body);
@@ -100,7 +101,7 @@ export class UsersController {
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Admin khóa hoặc kích hoạt lại tài khoản nhân viên' })
-  async toggleStaffStatus(@Param('id') id: string) {
+  async toggleStaffStatus(@Param('id', ParseUUIDPipe) id: string) {
     return this.usersService.toggleStaffStatus(id);
   }
 
@@ -111,7 +112,7 @@ export class UsersController {
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Admin đặt lại mật khẩu mới cho nhân viên' })
   async resetStaffPassword(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() body: ResetStaffPasswordDto,
   ) {
     return this.usersService.resetStaffPassword(id, body);

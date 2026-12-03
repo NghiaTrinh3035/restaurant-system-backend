@@ -3,6 +3,7 @@ import {
   ForbiddenException,
   Injectable,
   InternalServerErrorException,
+  Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Role } from '@prisma/client';
@@ -11,7 +12,7 @@ import type { ICurrentUser } from 'src/core/common/interfaces/current-user.inter
 import { UploadFolder } from './dto/upload-image-query.dto';
 
 export const MAX_UPLOAD_IMAGE_BYTES = 5 * 1024 * 1024;
-const ALLOWED_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+export const ALLOWED_UPLOAD_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 export interface UploadedImagePayload {
   url: string;
@@ -54,6 +55,7 @@ function hasValidImageSignature(buffer: Buffer, mimetype: string): boolean {
 
 @Injectable()
 export class UploadsService {
+  private readonly logger = new Logger(UploadsService.name);
   private readonly baseFolder: string;
 
   constructor(private readonly configService: ConfigService) {
@@ -90,7 +92,7 @@ export class UploadsService {
     }
 
     if (
-      !ALLOWED_MIME_TYPES.has(file.mimetype) ||
+      !ALLOWED_UPLOAD_MIME_TYPES.has(file.mimetype) ||
       !hasValidImageSignature(file.buffer, file.mimetype)
     ) {
       throw new BadRequestException(
@@ -121,11 +123,9 @@ export class UploadsService {
 
       uploadStream.end(file.buffer);
     }).catch((error: unknown) => {
-      const message =
-        error instanceof Error && error.message
-          ? error.message
-          : 'Không thể tải ảnh lên Cloudinary.';
-      throw new BadRequestException(`Tải ảnh thất bại: ${message}`);
+      const detail = error instanceof Error ? error.message : String(error);
+      this.logger.error(`[Cloudinary] Upload failed: ${detail}`);
+      throw new BadRequestException('Tải ảnh lên thất bại, vui lòng thử lại.');
     });
 
     return {

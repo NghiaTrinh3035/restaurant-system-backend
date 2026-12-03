@@ -1,6 +1,5 @@
 import {
   BadRequestException,
-  ForbiddenException,
   Injectable,
   NotFoundException,
   Logger,
@@ -14,9 +13,12 @@ import {
   KitchenItemStatus,
   PickupOrderStatus,
   Prisma,
-  Role,
 } from '@prisma/client';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
+import {
+  assertBranchAccess,
+  resolveScopedBranchId,
+} from 'src/core/common/helpers/branch-access.helper';
 import { QueryKitchenQueueDto } from '../dtos/query-kitchen-queue.dto';
 import { UpdateKitchenItemStatusDto } from '../dtos/update-kitchen-item-status.dto';
 import { UpdateKitchenBatchStatusDto } from '../dtos/update-kitchen-batch-status.dto';
@@ -190,12 +192,17 @@ export class KitchenService {
       throw new NotFoundException('Không tìm thấy món ăn trong hàng đợi bếp.');
     }
 
+    assertBranchAccess(
+      user,
+      item.batch.branchId,
+      'Bạn không có quyền thao tác trên bếp của chi nhánh khác.',
+    );
+
     if (
-      (user.role === Role.STAFF || user.role === Role.KITCHEN) &&
-      user.branchId &&
-      item.batch.branchId !== user.branchId
+      item.status === KitchenItemStatus.CANCELLED ||
+      item.status === KitchenItemStatus.SERVED
     ) {
-      throw new ForbiddenException('Bạn không có quyền thao tác trên bếp của chi nhánh khác.');
+      throw new BadRequestException('Món ăn đã hoàn tất phục vụ hoặc đã hủy, không thể thay đổi trạng thái.');
     }
 
     const now = new Date();
@@ -284,13 +291,11 @@ export class KitchenService {
       throw new NotFoundException('Không tìm thấy đợt gọi món.');
     }
 
-    if (
-      (user.role === Role.STAFF || user.role === Role.KITCHEN) &&
-      user.branchId &&
-      batch.branchId !== user.branchId
-    ) {
-      throw new ForbiddenException('Bạn không có quyền thao tác trên bếp của chi nhánh khác.');
-    }
+    assertBranchAccess(
+      user,
+      batch.branchId,
+      'Bạn không có quyền thao tác trên bếp của chi nhánh khác.',
+    );
 
     const now = new Date();
     const updateData: Prisma.OrderItemUpdateManyMutationInput = { status: dto.status };
@@ -366,10 +371,12 @@ export class KitchenService {
   }
 
   private resolveBranchId(queryBranchId?: string, user?: ICurrentUser): string {
-    if (user && (user.role === Role.STAFF || user.role === Role.KITCHEN)) {
-      if (user.branchId) return user.branchId;
-    }
-    if (queryBranchId) return queryBranchId;
+    const scopedBranchId = resolveScopedBranchId(
+      user,
+      queryBranchId,
+      'Tài khoản nhân viên/bếp chưa được gán chi nhánh làm việc.',
+    );
+    if (scopedBranchId) return scopedBranchId;
     throw new BadRequestException(
       'Vui lòng chỉ định branchId chi nhánh cần theo dõi hàng đợi bếp.',
     );

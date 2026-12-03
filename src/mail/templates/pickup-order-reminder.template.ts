@@ -1,3 +1,5 @@
+import { escapeHtml, escapeSafeHttpUrl } from '../helpers/html-escape.helper';
+
 export interface PickupOrderReminderEmailData {
   customerName: string;
   orderCode: string;
@@ -27,10 +29,16 @@ function formatDate(dateStr: string): string {
 export function buildPickupOrderReminderEmailTemplate(
   data: PickupOrderReminderEmailData,
 ): string {
-  const formattedDate = formatDate(data.pickupDate);
+  const formattedDate = escapeHtml(formatDate(data.pickupDate));
+  const customerName = escapeHtml(data.customerName);
+  const orderCode = escapeHtml(data.orderCode);
+  const branchName = escapeHtml(data.branchName);
+  const branchAddress = escapeHtml(data.branchAddress);
+  const branchPhone = escapeHtml(data.branchPhone);
+  const pickupTime = escapeHtml(data.pickupTime);
   const viewUrl = data.appPublicUrl
-    ? `${data.appPublicUrl.replace(/\/+$/, '')}/profile?tab=pickup-orders`
-    : null;
+    ? escapeSafeHttpUrl(`${data.appPublicUrl.replace(/\/+$/, '')}/profile?tab=pickup-orders`)
+    : '';
 
   return `
 <!DOCTYPE html>
@@ -54,16 +62,16 @@ export function buildPickupOrderReminderEmailTemplate(
       <!-- MAIN CONTENT -->
       <div style="padding: 32px 28px;">
         <p style="font-size: 15px; color: #334155; margin: 0 0 16px;">
-          Xin chào <strong>${data.customerName}</strong>,
+          Xin chào <strong>${customerName}</strong>,
         </p>
         <p style="font-size: 14px; color: #475569; margin: 0 0 24px; line-height: 1.6;">
-          Quý khách có lịch hẹn đến nhận đơn hàng mang về (${data.itemCount} món) tại chi nhánh <strong>${data.branchName}</strong> vào lúc <strong style="color: #ea580c;">${data.pickupTime} ngày ${formattedDate}</strong>.
+          Quý khách có lịch hẹn đến nhận đơn hàng mang về (${data.itemCount} món) tại chi nhánh <strong>${branchName}</strong> vào lúc <strong style="color: #ea580c;">${pickupTime} ngày ${formattedDate}</strong>.
         </p>
 
         <div style="background-color: #fff7ed; border: 2px dashed #fdba74; border-radius: 12px; padding: 20px 24px; text-align: center; margin-bottom: 24px;">
           <span style="font-size: 12px; text-transform: uppercase; color: #c2410c; font-weight: 700; letter-spacing: 1px;">Mã nhận hàng tại quầy</span>
           <div style="font-size: 30px; font-weight: 900; color: #ea580c; font-family: monospace; letter-spacing: 2px; margin-top: 6px;">
-            ${data.orderCode}
+            ${orderCode}
           </div>
           <p style="margin: 6px 0 0; font-size: 13px; color: #9a3412; font-weight: 600;">
             Tổng giá trị đơn: ${formatCurrency(Number(data.totalAmount))}
@@ -73,24 +81,24 @@ export function buildPickupOrderReminderEmailTemplate(
         <table style="width: 100%; border-collapse: collapse; font-size: 14px; margin-bottom: 20px;">
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b; width: 38%;">Chi nhánh lấy món:</td>
-            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${data.branchName}</td>
+            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${branchName}</td>
           </tr>
           ${
-            data.branchAddress
+            branchAddress
               ? `
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Địa chỉ:</td>
-            <td style="padding: 10px 0; color: #0f172a;">${data.branchAddress}</td>
+            <td style="padding: 10px 0; color: #0f172a;">${branchAddress}</td>
           </tr>
           `
               : ''
           }
           ${
-            data.branchPhone
+            branchPhone
               ? `
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Hotline chi nhánh:</td>
-            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${data.branchPhone}</td>
+            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${branchPhone}</td>
           </tr>
           `
               : ''

@@ -1,3 +1,5 @@
+import { escapeHtml } from '../helpers/html-escape.helper';
+
 export interface PickupOrderReadyEmailData {
   customerName: string;
   orderCode: string;
@@ -14,6 +16,13 @@ function formatCurrency(amount: number): string {
 }
 
 export function buildPickupOrderReadyEmailTemplate(data: PickupOrderReadyEmailData): string {
+  const customerName = escapeHtml(data.customerName);
+  const orderCode = escapeHtml(data.orderCode);
+  const branchName = escapeHtml(data.branchName);
+  const branchAddress = escapeHtml(data.branchAddress);
+  const branchPhone = escapeHtml(data.branchPhone);
+  const pickupTime = escapeHtml(data.pickupTime);
+
   return `
 <!DOCTYPE html>
 <html lang="vi">
@@ -36,17 +45,17 @@ export function buildPickupOrderReadyEmailTemplate(data: PickupOrderReadyEmailDa
       <!-- MAIN CONTENT -->
       <div style="padding: 32px 28px;">
         <p style="font-size: 15px; color: #334155; margin: 0 0 16px;">
-          Xin chào <strong>${data.customerName}</strong>,
+          Xin chào <strong>${customerName}</strong>,
         </p>
         <p style="font-size: 14px; color: #475569; margin: 0 0 24px; line-height: 1.6;">
-          Bếp tại chi nhánh <strong>${data.branchName}</strong> vừa hoàn tất chế biến và đóng gói đơn hàng (${data.itemCount} món). Quý khách có thể ghé quầy mang về của chi nhánh để nhận món ngay bây giờ!
+          Bếp tại chi nhánh <strong>${branchName}</strong> vừa hoàn tất chế biến và đóng gói đơn hàng (${data.itemCount} món). Quý khách có thể ghé quầy mang về của chi nhánh để nhận món ngay bây giờ!
         </p>
 
         <!-- CODE BOX -->
         <div style="background-color: #f0fdf4; border: 2px dashed #86efac; border-radius: 12px; padding: 20px 24px; text-align: center; margin-bottom: 24px;">
           <span style="font-size: 12px; text-transform: uppercase; color: #15803d; font-weight: 700; letter-spacing: 1px;">Mã nhận hàng tại quầy</span>
           <div style="font-size: 32px; font-weight: 900; color: #16a34a; font-family: monospace; letter-spacing: 2px; margin-top: 6px;">
-            ${data.orderCode}
+            ${orderCode}
           </div>
           <p style="margin: 6px 0 0; font-size: 13px; color: #166534; font-weight: 600;">
             Đã thanh toán: ${formatCurrency(Number(data.totalAmount))}
@@ -57,31 +66,31 @@ export function buildPickupOrderReadyEmailTemplate(data: PickupOrderReadyEmailDa
         <table style="width: 100%; border-collapse: collapse; font-size: 14px; margin-bottom: 24px;">
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b; width: 38%;">Chi nhánh lấy món:</td>
-            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${data.branchName}</td>
+            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${branchName}</td>
           </tr>
           ${
-            data.branchAddress
+            branchAddress
               ? `
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Địa chỉ:</td>
-            <td style="padding: 10px 0; color: #0f172a;">${data.branchAddress}</td>
+            <td style="padding: 10px 0; color: #0f172a;">${branchAddress}</td>
           </tr>
           `
               : ''
           }
           ${
-            data.branchPhone
+            branchPhone
               ? `
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Hotline liên hệ:</td>
-            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${data.branchPhone}</td>
+            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${branchPhone}</td>
           </tr>
           `
               : ''
           }
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Khung giờ hẹn lấy:</td>
-            <td style="padding: 10px 0; color: #16a34a; font-weight: 700;">${data.pickupTime}</td>
+            <td style="padding: 10px 0; color: #16a34a; font-weight: 700;">${pickupTime}</td>
           </tr>
         </table>
 

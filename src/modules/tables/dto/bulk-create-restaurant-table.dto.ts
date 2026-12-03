@@ -1,4 +1,4 @@
-import { IsEnum, IsNumber, IsOptional, IsString, IsUUID, Min } from 'class-validator';
+import { IsEnum, IsNumber, IsOptional, IsString, IsUUID, Max, Min } from 'class-validator';
 import { RestaurantTableStatus } from '@prisma/client';
 
 export class BulkCreateRestaurantTableDto {
@@ -11,9 +11,12 @@ export class BulkCreateRestaurantTableDto {
 
   @IsNumber()
   @Min(1)
+  @Max(100, { message: 'Số lượng tạo hàng loạt tối đa 100 bàn mỗi lần.' })
   quantity: number;
 
   @IsNumber()
+  @Min(1)
+  @Max(50)
   floor: number;
 
   @IsOptional()

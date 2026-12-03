@@ -5,12 +5,14 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Request } from 'express';
 import { PickupOrdersService } from '../services/pickup-orders.service';
@@ -34,6 +36,7 @@ export class PickupOrdersController {
 
   @Post()
   @Public()
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({ summary: 'Khách hàng đặt trước món ăn hẹn giờ đến lấy mang về' })
   @ResponseMessage('Đặt món mang về thành công.')
@@ -42,15 +45,7 @@ export class PickupOrdersController {
     @Req() req: Request,
     @CurrentUser() user?: ICurrentUser,
   ) {
-    const forwardedFor = req.headers['x-forwarded-for'];
-    const rawIp =
-      typeof forwardedFor === 'string'
-        ? forwardedFor
-        : Array.isArray(forwardedFor)
-          ? forwardedFor[0]
-          : req.ip;
-
-    return this.pickupOrdersService.createPickupOrder(dto, user, rawIp);
+    return this.pickupOrdersService.createPickupOrder(dto, user, req.ip);
   }
 
   @Get('my-history')
@@ -91,12 +86,13 @@ export class PickupOrdersController {
   }
 
   @Patch(':id/cancel')
-  @UseGuards(JwtAuthGuard)
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.USER, Role.STAFF, Role.ADMIN)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Hủy đơn hàng mang về' })
   @ResponseMessage('Hủy đơn hàng mang về thành công.')
   async cancelPickupOrder(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @CurrentUser() user: ICurrentUser,
     @Body('reason') reason?: string,
   ) {
@@ -110,7 +106,7 @@ export class PickupOrdersController {
   @ApiOperation({ summary: 'Nhân viên cập nhật trạng thái chế biến (CONFIRMED -> PREPARING -> READY -> COMPLETED)' })
   @ResponseMessage('Cập nhật trạng thái đơn mang về thành công.')
   async updatePickupOrderStatus(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdatePickupOrderStatusDto,
     @CurrentUser() user: ICurrentUser,
   ) {

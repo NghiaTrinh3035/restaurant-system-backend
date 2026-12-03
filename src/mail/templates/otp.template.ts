@@ -1,4 +1,7 @@
+import { escapeHtml } from '../helpers/html-escape.helper';
+
 export function buildOtpEmailTemplate(otp: string): string {
+  const safeOtp = escapeHtml(otp);
   return `
 <!DOCTYPE html>
 <html lang="vi">
@@ -106,7 +109,7 @@ export function buildOtpEmailTemplate(otp: string): string {
           Vui lòng nhập mã bên dưới vào ứng dụng.
         </p>
         <div class="otp-box">
-          <p class="otp-code">${otp}</p>
+          <p class="otp-code">${safeOtp}</p>
         </div>
         <p class="expiry-note">⏱ Mã có hiệu lực trong <strong>5 phút</strong>.</p>
         <p class="warning">Nếu bạn không yêu cầu mã này, vui lòng bỏ qua email này.</p>

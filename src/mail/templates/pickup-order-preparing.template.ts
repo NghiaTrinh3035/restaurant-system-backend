@@ -1,3 +1,5 @@
+import { escapeHtml } from '../helpers/html-escape.helper';
+
 export interface PickupOrderPreparingEmailData {
   customerName: string;
   orderCode: string;
@@ -25,13 +27,19 @@ function formatDate(dateStr: string): string {
 export function buildPickupOrderPreparingEmailTemplate(
   data: PickupOrderPreparingEmailData,
 ): string {
-  const formattedDate = formatDate(data.pickupDate);
+  const formattedDate = escapeHtml(formatDate(data.pickupDate));
+  const customerName = escapeHtml(data.customerName);
+  const orderCode = escapeHtml(data.orderCode);
+  const branchName = escapeHtml(data.branchName);
+  const branchAddress = escapeHtml(data.branchAddress);
+  const branchPhone = escapeHtml(data.branchPhone);
+  const pickupTime = escapeHtml(data.pickupTime);
   const itemsPreview =
     data.items && data.items.length > 0
       ? data.items
           .map(
             (i) =>
-              `<li style="margin: 4px 0; color: #334155;"><strong>${i.quantity}x</strong> ${i.name}</li>`,
+              `<li style="margin: 4px 0; color: #334155;"><strong>${i.quantity}x</strong> ${escapeHtml(i.name)}</li>`,
           )
           .join('')
       : '';
@@ -58,19 +66,19 @@ export function buildPickupOrderPreparingEmailTemplate(
       <!-- MAIN CONTENT -->
       <div style="padding: 32px 28px;">
         <p style="font-size: 15px; color: #334155; margin: 0 0 16px;">
-          Xin chào <strong>${data.customerName}</strong>,
+          Xin chào <strong>${customerName}</strong>,
         </p>
         <p style="font-size: 14px; color: #475569; margin: 0 0 24px; line-height: 1.6;">
-          Đầu bếp tại chi nhánh <strong>${data.branchName}</strong> đã bắt đầu chế biến đơn hàng gồm <strong>${data.itemCount} món</strong> của quý khách. Sắp có món nóng hổi để quý khách ghé lấy theo lịch hẹn!
+          Đầu bếp tại chi nhánh <strong>${branchName}</strong> đã bắt đầu chế biến đơn hàng gồm <strong>${data.itemCount} món</strong> của quý khách. Sắp có món nóng hổi để quý khách ghé lấy theo lịch hẹn!
         </p>
 
         <div style="background-color: #faf5ff; border: 2px dashed #c084fc; border-radius: 12px; padding: 18px 24px; text-align: center; margin-bottom: 24px;">
           <span style="font-size: 12px; text-transform: uppercase; color: #7e22ce; font-weight: 700; letter-spacing: 1px;">Mã đơn hàng mang về</span>
           <div style="font-size: 28px; font-weight: 900; color: #7c3aed; font-family: monospace; letter-spacing: 2px; margin-top: 6px;">
-            ${data.orderCode}
+            ${orderCode}
           </div>
           <p style="margin: 6px 0 0; font-size: 13px; color: #6b21a8; font-weight: 600;">
-            Giờ hẹn đến lấy: ${data.pickupTime} · Ngày ${formattedDate}
+            Giờ hẹn đến lấy: ${pickupTime} · Ngày ${formattedDate}
           </p>
         </div>
 
@@ -90,24 +98,24 @@ export function buildPickupOrderPreparingEmailTemplate(
         <table style="width: 100%; border-collapse: collapse; font-size: 14px; margin-bottom: 20px;">
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b; width: 38%;">Chi nhánh:</td>
-            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${data.branchName}</td>
+            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${branchName}</td>
           </tr>
           ${
-            data.branchAddress
+            branchAddress
               ? `
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Địa chỉ:</td>
-            <td style="padding: 10px 0; color: #0f172a;">${data.branchAddress}</td>
+            <td style="padding: 10px 0; color: #0f172a;">${branchAddress}</td>
           </tr>
           `
               : ''
           }
           ${
-            data.branchPhone
+            branchPhone
               ? `
           <tr style="border-bottom: 1px solid #f1f5f9;">
             <td style="padding: 10px 0; color: #64748b;">Hotline chi nhánh:</td>
-            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${data.branchPhone}</td>
+            <td style="padding: 10px 0; color: #0f172a; font-weight: 600;">${branchPhone}</td>
           </tr>
           `
               : ''

@@ -1,9 +1,11 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
   Logger,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { TablesGateway } from 'src/gateway/tables.gateway';
@@ -14,8 +16,18 @@ import { QueryPickupOrderDto } from '../dtos/query-pickup-order.dto';
 import { UpdatePickupOrderStatusDto } from '../dtos/update-pickup-order-status.dto';
 import { PaginationMetaDto } from 'src/core/dto/api-response.dto';
 import { PaginationQueryDto } from 'src/core/dto/pagination-query.dto';
-import { PaymentPurpose, PickupOrderStatus, Prisma, Role } from '@prisma/client';
+import {
+  PaymentPurpose,
+  PaymentStatus,
+  PickupOrderStatus,
+  Prisma,
+  Role,
+} from '@prisma/client';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
+import {
+  assertBranchAccess,
+  resolveScopedBranchId,
+} from 'src/core/common/helpers/branch-access.helper';
 import { PaymentsService } from 'src/modules/payments/services/payments.service';
 import {
   generatePickupCode,
@@ -24,6 +36,33 @@ import {
   timeStringToMinutes,
   toDateOnly,
 } from '../helpers/pickup-order.helper';
+
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const VALID_PICKUP_TRANSITIONS: Record<PickupOrderStatus, PickupOrderStatus[]> = {
+  [PickupOrderStatus.PENDING]: [
+    PickupOrderStatus.CONFIRMED,
+    PickupOrderStatus.PREPARING,
+    PickupOrderStatus.CANCELLED,
+  ],
+  [PickupOrderStatus.CONFIRMED]: [
+    PickupOrderStatus.PREPARING,
+    PickupOrderStatus.READY,
+    PickupOrderStatus.COMPLETED,
+    PickupOrderStatus.CANCELLED,
+  ],
+  [PickupOrderStatus.PREPARING]: [
+    PickupOrderStatus.READY,
+    PickupOrderStatus.COMPLETED,
+    PickupOrderStatus.CANCELLED,
+  ],
+  [PickupOrderStatus.READY]: [
+    PickupOrderStatus.COMPLETED,
+    PickupOrderStatus.CANCELLED,
+  ],
+  [PickupOrderStatus.COMPLETED]: [],
+  [PickupOrderStatus.CANCELLED]: [],
+};
 
 @Injectable()
 export class PickupOrdersService {
@@ -63,9 +102,18 @@ export class PickupOrdersService {
     });
   }
 
-  private buildOrderLookupWhere(identifier: string): Prisma.PickupOrderWhereInput {
+  private buildOrderLookupWhere(
+    identifier: string,
+    requireUuidOnly = false,
+  ): Prisma.PickupOrderWhereInput {
     const clean = (identifier || '').trim();
-    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(clean);
+    const isUuid = UUID_REGEX.test(clean);
+    if (requireUuidOnly) {
+      if (!isUuid) {
+        throw new BadRequestException('Mã tra cứu đơn hàng không hợp lệ.');
+      }
+      return { id: clean };
+    }
     const orConditions: Prisma.PickupOrderWhereInput[] = [{ orderCode: clean }];
     if (isUuid) {
       orConditions.push({ id: clean });
@@ -133,6 +181,7 @@ export class PickupOrdersService {
         menuItemId: { in: itemIds },
         isActive: true,
         isAvailable: true,
+        menuItem: { isActive: true },
       },
       include: { menuItem: true },
     });
@@ -197,9 +246,37 @@ export class PickupOrdersService {
       },
     });
 
-    // 1. Gửi email hóa đơn & xác nhận đơn mang về cho khách (bất đồng bộ)
-    const recipientEmail = createdOrder?.customerEmail || user?.email;
-    if (recipientEmail && createdOrder) {
+    if (!createdOrder) {
+      throw new BadRequestException('Không thể khởi tạo đơn hàng mang về.');
+    }
+
+    let paymentRes: Awaited<ReturnType<PaymentsService['createPayment']>> | null = null;
+    if (dto.paymentProvider) {
+      try {
+        paymentRes = await this.paymentsService.createPayment(
+          {
+            provider: dto.paymentProvider,
+            purpose: PaymentPurpose.PICKUP_ORDER,
+            pickupOrderId: createdOrder.id,
+          },
+          user,
+          rawClientIp,
+        );
+      } catch (err) {
+        await this.prisma.pickupOrder.updateMany({
+          where: { id: createdOrder.id, status: PickupOrderStatus.PENDING },
+          data: {
+            status: PickupOrderStatus.CANCELLED,
+            cancelledReason: 'Không thể khởi tạo giao dịch thanh toán trực tuyến.',
+          },
+        });
+        throw err;
+      }
+    }
+
+    // 1. Gửi email hóa đơn & xác nhận đơn mang về cho khách sau khi khởi tạo đơn/giao dịch hợp lệ
+    const recipientEmail = createdOrder.customerEmail || user?.email;
+    if (recipientEmail) {
       const emailAllowed = await this.notificationsService.isEmailCategoryEnabled(
         createdOrder.userId,
         'pickup',
@@ -237,34 +314,22 @@ export class PickupOrdersService {
     }
 
     // 2. Phát sóng WebSocket thông báo cho chi nhánh, quản trị viên và khách hàng có đơn mang về mới
-    if (createdOrder) {
-      try {
-        this.tablesGateway.notifyPickupOrderEvent('pickupOrder:created', createdOrder);
-      } catch {
-        // Bỏ qua lỗi socket nếu có
-      }
-
-      if (!dto.paymentProvider) {
-        this.notificationsService.onPickupOrderCreated(createdOrder).catch((err) => {
-          this.logger.error(
-            `[Notification] Gửi thông báo đơn mang về mới thất bại (${createdOrder.orderCode}):`,
-            err,
-          );
-        });
-      }
+    try {
+      this.tablesGateway.notifyPickupOrderEvent('pickupOrder:created', createdOrder);
+    } catch {
+      // Bỏ qua lỗi socket nếu có
     }
 
-    if (dto.paymentProvider && createdOrder) {
-      const paymentRes = await this.paymentsService.createPayment(
-        {
-          provider: dto.paymentProvider,
-          purpose: PaymentPurpose.PICKUP_ORDER,
-          pickupOrderId: createdOrder.id,
-        },
-        user,
-        rawClientIp,
-      );
+    if (!dto.paymentProvider) {
+      this.notificationsService.onPickupOrderCreated(createdOrder).catch((err) => {
+        this.logger.error(
+          `[Notification] Gửi thông báo đơn mang về mới thất bại (${createdOrder.orderCode}):`,
+          err,
+        );
+      });
+    }
 
+    if (paymentRes) {
       return {
         ...createdOrder,
         payment: paymentRes,
@@ -276,14 +341,18 @@ export class PickupOrdersService {
   }
 
   async getPickupOrders(query: QueryPickupOrderDto, user?: ICurrentUser) {
-    const where: Prisma.PickupOrderWhereInput = {};
+    if (!user || user.role === Role.USER || user.role === Role.KITCHEN) {
+      throw new ForbiddenException('Bạn không có quyền truy cập danh sách đơn mang về.');
+    }
 
-    if (user && user.role === Role.STAFF) {
-      if (user.branchId) {
-        where.branchId = user.branchId;
-      }
-    } else if (query.branchId) {
-      where.branchId = query.branchId;
+    const where: Prisma.PickupOrderWhereInput = {};
+    const scopedBranchId = resolveScopedBranchId(
+      user,
+      query.branchId,
+      'Tài khoản nhân viên chưa được gán chi nhánh làm việc.',
+    );
+    if (scopedBranchId) {
+      where.branchId = scopedBranchId;
     }
 
     if (query.status) {
@@ -403,7 +472,7 @@ export class PickupOrdersService {
 
   async getPickupOrderById(id: string, user?: ICurrentUser) {
     const order = await this.prisma.pickupOrder.findFirst({
-      where: this.buildOrderLookupWhere(id),
+      where: this.buildOrderLookupWhere(id, !user),
       include: {
         branch: true,
         items: { include: { menuItem: true } },
@@ -427,8 +496,16 @@ export class PickupOrdersService {
       throw new NotFoundException('Không tìm thấy thông tin đơn hàng mang về.');
     }
 
-    if (user && user.role === Role.USER && order.userId && order.userId !== user.id) {
-      throw new ForbiddenException('Bạn không có quyền xem thông tin đơn hàng này.');
+    if (!user) {
+      if (order.userId) {
+        throw new UnauthorizedException('Vui lòng đăng nhập để xem thông tin đơn hàng này.');
+      }
+    } else if (user.role === Role.USER) {
+      if (order.userId !== user.id) {
+        throw new ForbiddenException('Bạn không có quyền xem thông tin đơn hàng này.');
+      }
+    } else {
+      assertBranchAccess(user, order.branchId, 'Bạn không có quyền xem đơn hàng thuộc chi nhánh khác.');
     }
 
     return {
@@ -438,53 +515,67 @@ export class PickupOrdersService {
   }
 
   async cancelPickupOrder(id: string, reason?: string, user?: ICurrentUser) {
-    const order = await this.getPickupOrderById(id, user);
-
-    if (user && user.role === Role.USER && order.userId !== user.id) {
+    if (!user || user.role === Role.KITCHEN) {
       throw new ForbiddenException('Bạn không có quyền hủy đơn hàng này.');
     }
 
-    if (
-      order.status === PickupOrderStatus.READY ||
-      order.status === PickupOrderStatus.COMPLETED ||
-      order.status === PickupOrderStatus.CANCELLED
-    ) {
+    const order = await this.getPickupOrderById(id, user);
+
+    if (user.role === Role.USER && order.userId !== user.id) {
+      throw new ForbiddenException('Bạn không có quyền hủy đơn hàng này.');
+    }
+
+    const cancellableStatuses: PickupOrderStatus[] = [
+      PickupOrderStatus.PENDING,
+      PickupOrderStatus.CONFIRMED,
+      PickupOrderStatus.PREPARING,
+    ];
+    if (!cancellableStatuses.includes(order.status)) {
       throw new BadRequestException('Không thể hủy đơn hàng ở trạng thái hiện tại.');
     }
 
     const refundReason =
-      reason || (user?.role === Role.USER ? 'Khách yêu cầu hủy đơn' : 'Nhà hàng hủy đơn');
+      reason || (user.role === Role.USER ? 'Khách yêu cầu hủy đơn' : 'Nhà hàng hủy đơn');
 
-    const updated = await this.prisma.pickupOrder.update({
-      where: { id: order.id },
-      data: {
-        status: PickupOrderStatus.CANCELLED,
-        cancelledReason: refundReason,
-      },
-      include: {
-        branch: true,
-        items: { include: { menuItem: true } },
-        payments: {
-          select: {
-            id: true,
-            transactionCode: true,
-            provider: true,
-            status: true,
-            amount: true,
-            paidAt: true,
-            refundedAt: true,
-            refundReason: true,
-          },
-          orderBy: { createdAt: 'desc' },
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const claim = await tx.pickupOrder.updateMany({
+        where: { id: order.id, status: { in: cancellableStatuses } },
+        data: {
+          status: PickupOrderStatus.CANCELLED,
+          cancelledReason: refundReason,
         },
-      },
-    });
+      });
+      if (claim.count !== 1) {
+        throw new ConflictException('Trạng thái đơn hàng vừa thay đổi, không thể hủy.');
+      }
 
-    try {
-      await this.paymentsService.markRefunded({ pickupOrderId: order.id }, refundReason);
-    } catch (err) {
-      this.logger.error(`[Refund] Hoàn tiền thất bại cho đơn ${order.orderCode}:`, err);
-    }
+      await tx.paymentTransaction.updateMany({
+        where: { pickupOrderId: order.id, status: PaymentStatus.PENDING },
+        data: { status: PaymentStatus.EXPIRED },
+      });
+      await this.paymentsService.markRefunded({ pickupOrderId: order.id }, refundReason, tx);
+
+      return tx.pickupOrder.findUniqueOrThrow({
+        where: { id: order.id },
+        include: {
+          branch: true,
+          items: { include: { menuItem: true } },
+          payments: {
+            select: {
+              id: true,
+              transactionCode: true,
+              provider: true,
+              status: true,
+              amount: true,
+              paidAt: true,
+              refundedAt: true,
+              refundReason: true,
+            },
+            orderBy: { createdAt: 'desc' },
+          },
+        },
+      });
+    });
 
     try {
       this.tablesGateway.notifyPickupOrderEvent('pickupOrder:statusChanged', updated);
@@ -492,7 +583,7 @@ export class PickupOrdersService {
       // Bỏ qua lỗi socket
     }
 
-    if (!user || user.role === Role.USER) {
+    if (user.role === Role.USER) {
       this.notificationsService
         .onPickupOrderCancelledByCustomer({ ...updated, status: order.status }, refundReason)
         .catch((err) => {
@@ -523,35 +614,57 @@ export class PickupOrdersService {
     const order = await this.getPickupOrderById(id, user);
     const previousStatus = order.status;
 
-    if (user.role === Role.STAFF && user.branchId && order.branchId !== user.branchId) {
-      throw new ForbiddenException('Bạn chỉ có quyền cập nhật đơn hàng thuộc chi nhánh của mình.');
+    assertBranchAccess(
+      user,
+      order.branchId,
+      'Bạn chỉ có quyền cập nhật đơn hàng thuộc chi nhánh của mình.',
+    );
+
+    if (dto.status === previousStatus) {
+      return order;
     }
 
-    const updated = await this.prisma.pickupOrder.update({
-      where: { id: order.id },
-      data: {
-        status: dto.status,
-        ...(dto.status === PickupOrderStatus.CANCELLED && dto.cancelledReason
-          ? { cancelledReason: dto.cancelledReason }
-          : {}),
-      },
-      include: {
-        branch: true,
-        items: { include: { menuItem: true } },
-        user: { select: { email: true, fullName: true } },
-      },
-    });
+    if (!VALID_PICKUP_TRANSITIONS[previousStatus].includes(dto.status)) {
+      throw new BadRequestException(
+        `Không thể chuyển trạng thái đơn mang về từ ${previousStatus} sang ${dto.status}.`,
+      );
+    }
 
-    if (dto.status === PickupOrderStatus.CANCELLED) {
-      try {
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const claim = await tx.pickupOrder.updateMany({
+        where: { id: order.id, status: previousStatus },
+        data: {
+          status: dto.status,
+          ...(dto.status === PickupOrderStatus.CANCELLED && dto.cancelledReason
+            ? { cancelledReason: dto.cancelledReason }
+            : {}),
+        },
+      });
+      if (claim.count !== 1) {
+        throw new ConflictException('Trạng thái đơn hàng vừa được cập nhật đồng thời.');
+      }
+
+      if (dto.status === PickupOrderStatus.CANCELLED) {
+        await tx.paymentTransaction.updateMany({
+          where: { pickupOrderId: order.id, status: PaymentStatus.PENDING },
+          data: { status: PaymentStatus.EXPIRED },
+        });
         await this.paymentsService.markRefunded(
           { pickupOrderId: order.id },
           dto.cancelledReason || 'Nhà hàng hủy đơn',
+          tx,
         );
-      } catch (err) {
-        this.logger.error(`[Refund] Hoàn tiền thất bại cho đơn ${order.orderCode}:`, err);
       }
-    }
+
+      return tx.pickupOrder.findUniqueOrThrow({
+        where: { id: order.id },
+        include: {
+          branch: true,
+          items: { include: { menuItem: true } },
+          user: { select: { email: true, fullName: true } },
+        },
+      });
+    });
 
     const recipientEmail = updated.customerEmail || updated.user?.email;
     const emailAllowed = recipientEmail
@@ -661,16 +774,31 @@ export class PickupOrdersService {
       throw new NotFoundException(`Không tìm thấy đơn hàng mang về với mã nhận hàng "${cleanCode}".`);
     }
 
-    if (user.role === Role.STAFF && user.branchId && order.branchId !== user.branchId) {
-      throw new ForbiddenException('Đơn hàng này thuộc chi nhánh khác.');
+    assertBranchAccess(user, order.branchId, 'Đơn hàng này thuộc chi nhánh khác.');
+
+    if (order.status === PickupOrderStatus.PENDING) {
+      const hasUnpaidOnline =
+        order.payments.length > 0 &&
+        !order.payments.some((p) => p.status === PaymentStatus.SUCCESS);
+      if (hasUnpaidOnline) {
+        throw new BadRequestException('Đơn hàng chưa hoàn tất thanh toán trực tuyến.');
+      }
+      await this.updatePickupOrderStatus(
+        order.id,
+        { status: PickupOrderStatus.CONFIRMED },
+        user,
+      );
+      return this.updatePickupOrderStatus(
+        order.id,
+        { status: PickupOrderStatus.COMPLETED },
+        user,
+      );
     }
 
-    // Nếu đơn chưa giao và chưa hủy -> tự động chuyển sang COMPLETED
     if (
       order.status === PickupOrderStatus.READY ||
       order.status === PickupOrderStatus.CONFIRMED ||
-      order.status === PickupOrderStatus.PREPARING ||
-      order.status === PickupOrderStatus.PENDING
+      order.status === PickupOrderStatus.PREPARING
     ) {
       return this.updatePickupOrderStatus(
         order.id,

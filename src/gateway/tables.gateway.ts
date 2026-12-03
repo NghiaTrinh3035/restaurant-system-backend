@@ -30,9 +30,24 @@ interface TypedSocketData {
   user?: SocketAuthUser | null;
 }
 
+const isAllowedWsOrigin = (origin: string | undefined): boolean => {
+  if (!origin) return true;
+  const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return allowedOrigins.includes(origin);
+};
+
 @WebSocketGateway({
   cors: {
-    origin: true,
+    origin: (origin, callback) => {
+      if (isAllowedWsOrigin(origin)) {
+        callback(null, true);
+      } else {
+        callback(new Error('Origin not allowed by WebSocket CORS'));
+      }
+    },
     credentials: true,
   },
 })
@@ -60,7 +75,11 @@ export class TablesGateway
     const token = this.extractToken(client);
     if (token) {
       try {
-        const payload = this.authJwtService.verifyAccessToken(token) as { sub: string };
+        const payload = this.authJwtService.verifyAccessToken(token);
+        if (await this.authJwtService.isAccessTokenRevoked(payload)) {
+          socketData.user = null;
+          return;
+        }
         const user = await this.prisma.user.findUnique({
           where: { id: payload.sub },
           select: {
@@ -122,6 +141,16 @@ export class TablesGateway
     return null;
   }
 
+  private isBranchStaffUser(user: SocketAuthUser | null | undefined, branchId: string): boolean {
+    if (!user) return false;
+    if (user.role === Role.ADMIN) return true;
+    return (
+      (user.role === Role.STAFF || user.role === Role.KITCHEN) &&
+      Boolean(user.branchId) &&
+      user.branchId === branchId
+    );
+  }
+
   /**
    * Tham gia vào Room theo chi nhánh: `branch:{branchId}`
    */
@@ -137,6 +166,12 @@ export class TablesGateway
 
     const room = `branch:${dto.branchId}`;
     await client.join(room);
+
+    const user = (client.data as TypedSocketData | undefined)?.user;
+    if (this.isBranchStaffUser(user, dto.branchId)) {
+      await client.join(`branch-staff:${dto.branchId}`);
+    }
+
     this.logger.log(`Client ${client.id} joined room ${room}`);
 
     client.emit('branch:joined', {
@@ -158,6 +193,7 @@ export class TablesGateway
 
     const room = `branch:${dto.branchId}`;
     await client.leave(room);
+    await client.leave(`branch-staff:${dto.branchId}`);
     this.logger.log(`Client ${client.id} left room ${room}`);
 
     client.emit('branch:left', {
@@ -176,6 +212,12 @@ export class TablesGateway
   ) {
     if (!dto || !dto.branchId) {
       client.emit('error', { message: 'branchId là bắt buộc khi tham gia room bếp' });
+      return;
+    }
+
+    const user = (client.data as TypedSocketData | undefined)?.user;
+    if (!this.isBranchStaffUser(user, dto.branchId)) {
+      client.emit('error', { message: 'Bạn không có quyền truy cập kênh bếp của chi nhánh này.' });
       return;
     }
 
@@ -304,8 +346,10 @@ export class TablesGateway
       return;
     }
 
-    // 3. Broadcast sự kiện tới toàn bộ người dùng trong phòng chi nhánh
-    this.server.to(room).emit('table:locked', result.lockInfo);
+    // 3. Phát sự kiện ẩn danh PII tới phòng chi nhánh công khai và đầy đủ hơn cho chủ sở hữu/nội bộ
+    const publicLockInfo = { ...result.lockInfo } as Record<string, unknown>;
+    delete publicLockInfo.userEmail;
+    this.server.to(room).emit('table:locked', publicLockInfo);
 
     // 4. Phản hồi xác nhận thành công riêng cho client yêu cầu
     client.emit('table:lock_success', result.lockInfo);
@@ -408,22 +452,37 @@ export class TablesGateway
   }
 
   /**
-   * Helper method phát sự kiện thay đổi trạng thái bàn (dành cho Admin/Staff cập nhật từ REST API)
+   * Helper method phát sự kiện thay đổi trạng thái bàn (ẩn PII ở room công khai, giữ đầy đủ cho nội bộ)
    */
-  notifyTableStatusChanged(branchId: string, tableData: any) {
-    const room = `branch:${branchId}`;
-    this.server.to(room).emit('table:status_changed', tableData);
+  notifyTableStatusChanged(
+    branchId: string,
+    tableData: {
+      id?: string;
+      tableId?: string;
+      status?: unknown;
+      tableNumber?: unknown;
+      note?: string | null;
+      dirtySince?: number | null;
+    },
+  ) {
+    this.server.to(`branch-staff:${branchId}`).emit('table:status_changed', tableData);
+    this.server.to(`branch:${branchId}`).emit('table:status_changed', {
+      id: tableData.id ?? tableData.tableId,
+      tableId: tableData.tableId ?? tableData.id,
+      status: tableData.status,
+      tableNumber: tableData.tableNumber,
+    });
   }
 
   /**
-   * Phát sự kiện có đơn đặt bàn mới tạo
+   * Phát sự kiện đơn đặt bàn chỉ tới nhân sự chi nhánh và chủ đơn (không phát PII ra phòng công khai)
    */
   private emitReservationEvent<T extends { userId?: string | null }>(
     event: string,
     branchId: string,
     reservation: T,
   ) {
-    let target = this.server.to(`branch:${branchId}`);
+    let target = this.server.to(`branch-staff:${branchId}`).to('admin:all');
     if (reservation.userId) {
       target = target.to(`user:${reservation.userId}`);
     }
@@ -457,11 +516,11 @@ export class TablesGateway
    */
   notifyKitchenItemStatusChanged(branchId: string, tableId: string, itemData: any) {
     const kitchenRoom = `kitchen:branch:${branchId}`;
-    const branchRoom = `branch:${branchId}`;
+    const branchStaffRoom = `branch-staff:${branchId}`;
     const tableRoom = `table:${tableId}`;
 
     this.server.to(kitchenRoom).emit('kitchen:item_updated', itemData);
-    this.server.to(branchRoom).emit('kitchen:item_updated', itemData);
+    this.server.to(branchStaffRoom).emit('kitchen:item_updated', itemData);
     if (tableId) {
       this.server.to(tableRoom).emit('table:item_status_changed', itemData);
     }
@@ -471,10 +530,10 @@ export class TablesGateway
    * Phát sự kiện bàn vừa gửi thêm đợt món mới
    */
   notifyTableOrderBatchCreated(branchId: string, tableId: string, data: any) {
-    const branchRoom = `branch:${branchId}`;
+    const branchStaffRoom = `branch-staff:${branchId}`;
     const tableRoom = `table:${tableId}`;
 
-    this.server.to(branchRoom).emit('table:batch_created', data);
+    this.server.to(branchStaffRoom).emit('table:batch_created', data);
     this.server.to(tableRoom).emit('table:batch_created', data);
   }
 
@@ -482,10 +541,10 @@ export class TablesGateway
    * Phát sự kiện hóa đơn tạm tính của bàn được cập nhật
    */
   notifyTableBillUpdated(branchId: string, tableId: string, invoiceData: any) {
-    const branchRoom = `branch:${branchId}`;
+    const branchStaffRoom = `branch-staff:${branchId}`;
     const tableRoom = `table:${tableId}`;
 
-    this.server.to(branchRoom).emit('table:bill_updated', invoiceData);
+    this.server.to(branchStaffRoom).emit('table:bill_updated', invoiceData);
     this.server.to(tableRoom).emit('table:bill_updated', invoiceData);
   }
 
@@ -493,10 +552,10 @@ export class TablesGateway
    * Phát sự kiện khách tại bàn nhấn yêu cầu thanh toán
    */
   notifyTablePaymentRequested(branchId: string, tableId: string, data: any) {
-    const branchRoom = `branch:${branchId}`;
+    const branchStaffRoom = `branch-staff:${branchId}`;
     const tableRoom = `table:${tableId}`;
 
-    this.server.to(branchRoom).emit('table:payment_requested', data);
+    this.server.to(branchStaffRoom).emit('table:payment_requested', data);
     this.server.to(tableRoom).emit('table:payment_requested', data);
   }
 
@@ -525,26 +584,35 @@ export class TablesGateway
    * Phát sự kiện hóa đơn bàn đã thanh toán xong
    */
   notifyTableInvoiceClosed(branchId: string, tableId: string, data: any) {
-    const branchRoom = `branch:${branchId}`;
+    const branchStaffRoom = `branch-staff:${branchId}`;
     const tableRoom = `table:${tableId}`;
 
-    this.server.to(branchRoom).emit('table:invoice_closed', data);
+    this.server.to(branchStaffRoom).emit('table:invoice_closed', data);
     this.server.to(tableRoom).emit('table:invoice_closed', data);
   }
 
   /**
-   * Phát sóng sự kiện đơn mang về tới chi nhánh, quản trị viên toàn hệ thống và chủ đơn
+   * Phát sóng sự kiện đơn mang về tới nhân sự chi nhánh, quản trị viên và chủ đơn;
+   * chỉ phát trạng thái tối giản không PII ra room công khai cho trang theo dõi đơn.
    */
   notifyPickupOrderEvent(
     event: 'pickupOrder:created' | 'pickupOrder:statusChanged',
-    order: { branchId: string; userId?: string | null },
+    order: { branchId: string; userId?: string | null; id?: string; orderCode?: string; status?: unknown },
   ) {
     if (!this.server) return;
-    let emitter = this.server.to(`branch:${order.branchId}`).to('admin:all');
+    let emitter = this.server.to(`branch-staff:${order.branchId}`).to('admin:all');
     if (order.userId) {
       emitter = emitter.to(`user:${order.userId}`);
     }
     emitter.emit(event, order);
+
+    if (event === 'pickupOrder:statusChanged') {
+      this.server.to(`branch:${order.branchId}`).emit('pickupOrder:statusChanged', {
+        id: order.id,
+        orderCode: order.orderCode,
+        status: order.status,
+      });
+    }
   }
 
   /**

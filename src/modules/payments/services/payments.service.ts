@@ -16,7 +16,6 @@ import {
   ReservationStatus,
   RestaurantTableStatus,
 } from '@prisma/client';
-import * as crypto from 'crypto';
 import type Redis from 'ioredis';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
 import { TablesGateway } from 'src/gateway/tables.gateway';
@@ -37,18 +36,23 @@ import { TableLockService } from 'src/modules/tables/services/table-lock.service
 import { CreatePaymentDto } from '../dto/create-payment.dto';
 import { QueryPaymentDto } from '../dto/query-payment.dto';
 import {
+  PAYMENT_EXPIRY_MINUTES,
+  acquirePaymentLock,
   generateTransactionCode,
   normalizeClientIp,
+  releasePaymentLock,
   sanitizePayloadForStorage,
 } from '../helpers/payment-crypto.helper';
-import { assertPaymentOwnership, resolvePaymentTarget } from '../helpers/payment-target.helper';
+import {
+  PAYMENT_HISTORY_SELECT,
+  PAYMENT_PUBLIC_DETAILS_SELECT,
+  PAYMENT_WITH_TARGET_INCLUDE,
+  assertPaymentOwnership,
+  formatTransactionWithTarget,
+  resolvePaymentTarget,
+} from '../helpers/payment-target.helper';
 import { MomoCallbackRawPayload, MomoGatewayService } from './momo-gateway.service';
 import { SepayGatewayService, SepayIpnPayload } from './sepay-gateway.service';
-
-const PAYMENT_EXPIRY_MINUTES = 15;
-const PAYMENT_LOCK_TTL_MS = 15000;
-const RELEASE_LOCK_LUA =
-  "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
 
 type CallbackOutcome = 'OK' | 'NOT_FOUND' | 'AMOUNT_MISMATCH' | 'ALREADY_CONFIRMED';
 
@@ -83,37 +87,58 @@ export class PaymentsService {
     rawClientIp?: string,
   ) {
     const clientIp = normalizeClientIp(rawClientIp);
-    const target = await resolvePaymentTarget(this.prisma, dto, user);
     const prefix = dto.provider === PaymentProvider.MOMO ? 'MM' : dto.provider === PaymentProvider.SEPAY ? 'SP' : 'PAY';
     const transactionCode = generateTransactionCode(prefix);
     const expiresAt = new Date(Date.now() + PAYMENT_EXPIRY_MINUTES * 60 * 1000);
 
-    const transaction = await this.prisma.$transaction(async (tx) => {
-      await tx.paymentTransaction.updateMany({
-        where: {
-          purpose: dto.purpose,
-          status: PaymentStatus.PENDING,
-          ...(target.pickupOrderId ? { pickupOrderId: target.pickupOrderId } : {}),
-          ...(target.reservationId ? { reservationId: target.reservationId } : {}),
-        },
-        data: { status: PaymentStatus.EXPIRED },
-      });
+    let target: Awaited<ReturnType<typeof resolvePaymentTarget>>;
+    let transaction: Awaited<ReturnType<Prisma.TransactionClient['paymentTransaction']['create']>>;
+    try {
+      const txCreated = await this.prisma.$transaction(
+        async (tx) => {
+          const resolvedTarget = await resolvePaymentTarget(tx, dto, user);
 
-      return tx.paymentTransaction.create({
-        data: {
-          transactionCode,
-          provider: dto.provider,
-          purpose: dto.purpose,
-          status: PaymentStatus.PENDING,
-          amount: target.amount,
-          reservationId: target.reservationId,
-          pickupOrderId: target.pickupOrderId,
-          userId: user ? user.id : null,
-          ipAddress: clientIp,
-          expiresAt,
+          await tx.paymentTransaction.updateMany({
+            where: {
+              purpose: dto.purpose,
+              status: PaymentStatus.PENDING,
+              ...(resolvedTarget.pickupOrderId ? { pickupOrderId: resolvedTarget.pickupOrderId } : {}),
+              ...(resolvedTarget.reservationId ? { reservationId: resolvedTarget.reservationId } : {}),
+            },
+            data: { status: PaymentStatus.EXPIRED },
+          });
+
+          const createdTx = await tx.paymentTransaction.create({
+            data: {
+              transactionCode,
+              provider: dto.provider,
+              purpose: dto.purpose,
+              status: PaymentStatus.PENDING,
+              amount: resolvedTarget.amount,
+              reservationId: resolvedTarget.reservationId,
+              pickupOrderId: resolvedTarget.pickupOrderId,
+              userId: user ? user.id : null,
+              ipAddress: clientIp,
+              expiresAt,
+            },
+          });
+
+          return { target: resolvedTarget, transaction: createdTx };
         },
-      });
-    });
+        {
+          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+          maxWait: 10000,
+          timeout: 15000,
+        },
+      );
+      target = txCreated.target;
+      transaction = txCreated.transaction;
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2034') {
+        throw new ConflictException('Yêu cầu thanh toán đang được khởi tạo đồng thời, vui lòng thử lại.');
+      }
+      throw err;
+    }
 
     let payUrl: string;
     try {
@@ -284,19 +309,7 @@ export class PaymentsService {
   private async fetchTransactionDetails(transactionCode: string) {
     const tx = await this.prisma.paymentTransaction.findUnique({
       where: { transactionCode },
-      select: {
-        id: true,
-        transactionCode: true,
-        provider: true,
-        purpose: true,
-        status: true,
-        amount: true,
-        gatewayResponseCode: true,
-        paidAt: true,
-        expiresAt: true,
-        reservationId: true,
-        pickupOrderId: true,
-      },
+      select: PAYMENT_PUBLIC_DETAILS_SELECT,
     });
 
     if (!tx) {
@@ -312,10 +325,7 @@ export class PaymentsService {
   async getTransactionByCode(transactionCode: string, user?: ICurrentUser) {
     const tx = await this.prisma.paymentTransaction.findUnique({
       where: { transactionCode },
-      include: {
-        pickupOrder: { select: { id: true, orderCode: true, branchId: true, userId: true, status: true } },
-        reservation: { select: { id: true, reservationCode: true, branchId: true, userId: true, status: true } },
-      },
+      include: PAYMENT_WITH_TARGET_INCLUDE,
     });
 
     if (!tx) {
@@ -324,38 +334,9 @@ export class PaymentsService {
 
     const ownerId = tx.pickupOrder?.userId ?? tx.reservation?.userId ?? tx.userId;
     const branchId = tx.pickupOrder?.branchId ?? tx.reservation?.branchId ?? null;
-    if (ownerId || branchId) {
-      assertPaymentOwnership(ownerId, branchId, user);
-    }
+    assertPaymentOwnership(ownerId, branchId, user);
 
-    return {
-      id: tx.id,
-      transactionCode: tx.transactionCode,
-      provider: tx.provider,
-      purpose: tx.purpose,
-      status: tx.status,
-      amount: Number(tx.amount),
-      gatewayResponseCode: tx.gatewayResponseCode,
-      paidAt: tx.paidAt,
-      expiresAt: tx.expiresAt,
-      createdAt: tx.createdAt,
-      pickupOrder: tx.pickupOrder
-        ? {
-            id: tx.pickupOrder.id,
-            orderCode: tx.pickupOrder.orderCode,
-            branchId: tx.pickupOrder.branchId,
-            status: tx.pickupOrder.status,
-          }
-        : null,
-      reservation: tx.reservation
-        ? {
-            id: tx.reservation.id,
-            reservationCode: tx.reservation.reservationCode,
-            branchId: tx.reservation.branchId,
-            status: tx.reservation.status,
-          }
-        : null,
-    };
+    return formatTransactionWithTarget(tx);
   }
 
   async cancelPendingPayment(transactionCode: string, user?: ICurrentUser) {
@@ -384,9 +365,7 @@ export class PaymentsService {
 
     const ownerId = txRecord.pickupOrder?.userId ?? txRecord.reservation?.userId ?? txRecord.userId;
     const branchId = txRecord.pickupOrder?.branchId ?? txRecord.reservation?.branchId ?? null;
-    if (ownerId || branchId) {
-      assertPaymentOwnership(ownerId, branchId, user);
-    }
+    assertPaymentOwnership(ownerId, branchId, user);
 
     if (txRecord.status !== PaymentStatus.PENDING) {
       return this.fetchTransactionDetails(transactionCode);
@@ -486,21 +465,7 @@ export class PaymentsService {
         ? { pickupOrderId: query.pickupOrderId }
         : { reservationId: query.reservationId },
       orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        transactionCode: true,
-        provider: true,
-        purpose: true,
-        status: true,
-        amount: true,
-        gatewayTransId: true,
-        gatewayResponseCode: true,
-        paidAt: true,
-        refundedAt: true,
-        refundReason: true,
-        expiresAt: true,
-        createdAt: true,
-      },
+      select: PAYMENT_HISTORY_SELECT,
     });
 
     return transactions.map((item) => ({
@@ -577,10 +542,9 @@ export class PaymentsService {
 
   private async processGatewayVerification(input: GatewayProcessInput): Promise<CallbackOutcome> {
     const lockKey = `payment:lock:${input.transactionCode}`;
-    const lockValue = crypto.randomUUID();
-    const lockAcquired = await this.redis.set(lockKey, lockValue, 'PX', PAYMENT_LOCK_TTL_MS, 'NX');
+    const lockValue = await acquirePaymentLock(this.redis, lockKey);
 
-    if (lockAcquired !== 'OK') {
+    if (!lockValue) {
       throw new ConflictException('Giao dịch đang được xử lý, vui lòng thử lại sau giây lát.');
     }
 
@@ -626,12 +590,27 @@ export class PaymentsService {
         return 'ALREADY_CONFIRMED';
       }
 
+      const now = new Date();
+      const isExpired = txRecord.expiresAt.getTime() < now.getTime();
+      const isTargetCancelled =
+        txRecord.pickupOrder?.status === PickupOrderStatus.CANCELLED ||
+        txRecord.reservation?.status === ReservationStatus.CANCELLED ||
+        txRecord.reservation?.status === ReservationStatus.NO_SHOW;
+      const shouldAutoRefund = input.isSuccess && (isExpired || isTargetCancelled);
+      const refundReason = isTargetCancelled
+        ? 'Giao dịch thành công sau khi đơn đã hủy — tự động đánh dấu hoàn tiền.'
+        : 'Giao dịch thành công sau khi hết hạn thanh toán — tự động đánh dấu hoàn tiền.';
+
       const wasAwaitingPayment = txRecord.reservation?.status === ReservationStatus.AWAITING_PAYMENT;
       const reservationTableIds = txRecord.reservation ? getReservationTableIds(txRecord.reservation) : [];
 
       const normalizedGatewayTransId =
         input.gatewayTransId && input.gatewayTransId !== '0' ? input.gatewayTransId : null;
-      const targetStatus = input.isSuccess ? PaymentStatus.SUCCESS : PaymentStatus.FAILED;
+      const targetStatus = shouldAutoRefund
+        ? PaymentStatus.REFUNDED
+        : input.isSuccess
+          ? PaymentStatus.SUCCESS
+          : PaymentStatus.FAILED;
       const sanitizedPayload = sanitizePayloadForStorage(input.rawPayload) as Prisma.InputJsonValue;
 
       let txResult: {
@@ -653,12 +632,17 @@ export class PaymentsService {
               gatewayTransId: normalizedGatewayTransId,
               gatewayResponseCode: input.responseCode,
               rawCallbackPayload: sanitizedPayload,
-              paidAt: input.isSuccess ? new Date() : null,
+              paidAt: input.isSuccess ? now : null,
+              ...(shouldAutoRefund ? { refundedAt: now, refundReason } : {}),
             },
           });
 
           if (res.count === 0) {
             return { count: 0, closedInvoices: [] };
+          }
+
+          if (shouldAutoRefund) {
+            return { count: res.count, closedInvoices: [] };
           }
 
           if (
@@ -764,17 +748,13 @@ export class PaymentsService {
             reservationId: txRecord.reservationId,
           });
 
-          if (input.isSuccess && txRecord.pickupOrderId) {
-            this.tablesGateway.server?.to(`branch:${branchId}`).emit('pickupOrder:statusChanged', {
-              id: txRecord.pickupOrderId,
-              status: PickupOrderStatus.CONFIRMED,
-            });
+          if (!shouldAutoRefund && input.isSuccess && txRecord.pickupOrderId) {
             this.tablesGateway.notifyPickupOrderEvent?.('pickupOrder:statusChanged', {
               id: txRecord.pickupOrderId,
               branchId,
               userId: txRecord.pickupOrder?.userId ?? null,
               status: PickupOrderStatus.CONFIRMED,
-            } as { branchId: string; userId?: string | null });
+            });
 
             this.prisma.pickupOrder
               .findUnique({
@@ -814,8 +794,28 @@ export class PaymentsService {
             }
           }
 
+          if (shouldAutoRefund) {
+            const refundUserId =
+              txRecord.pickupOrder?.userId ?? txRecord.reservation?.userId ?? txRecord.userId;
+            if (refundUserId) {
+              this.notificationsService
+                .onPaymentRefunded({
+                  userId: refundUserId,
+                  branchId,
+                  amount: Number(txRecord.amount),
+                  targetCode:
+                    txRecord.pickupOrder?.orderCode ??
+                    txRecord.reservation?.reservationCode ??
+                    null,
+                  targetType: txRecord.pickupOrderId ? 'PICKUP' : 'RESERVATION',
+                  reason: refundReason,
+                })
+                .catch(() => {});
+            }
+          }
+
           if (
-            !input.isSuccess &&
+            (!input.isSuccess || shouldAutoRefund) &&
             wasAwaitingPayment &&
             txRecord.purpose === PaymentPurpose.RESERVATION_DEPOSIT &&
             txRecord.reservation
@@ -837,7 +837,7 @@ export class PaymentsService {
             }
           }
 
-          if (input.isSuccess && txRecord.reservationId) {
+          if (!shouldAutoRefund && input.isSuccess && txRecord.reservationId) {
             const nextStatus =
               txRecord.purpose === PaymentPurpose.RESERVATION_SETTLEMENT
                 ? ReservationStatus.COMPLETED
@@ -903,10 +903,6 @@ export class PaymentsService {
                 }
               }
             } else {
-              this.tablesGateway.server?.to(`branch:${branchId}`).emit('reservation:statusChanged', {
-                id: txRecord.reservationId,
-                status: nextStatus,
-              });
               this.tablesGateway.notifyReservationUpdated?.(branchId, {
                 id: txRecord.reservationId,
                 status: nextStatus,
@@ -952,7 +948,7 @@ export class PaymentsService {
       return 'OK';
     } finally {
       try {
-        await this.redis.eval(RELEASE_LOCK_LUA, 1, lockKey, lockValue);
+        await releasePaymentLock(this.redis, lockKey, lockValue);
       } catch (err) {
         this.logger.warn(`Không thể giải phóng Redis lock ${lockKey}:`, err);
       }

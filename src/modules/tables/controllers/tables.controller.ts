@@ -4,18 +4,16 @@ import {
   Delete,
   Get,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
-  Req,
   UseGuards,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { TableLockService } from '../services/table-lock.service';
 import { SearchAvailableTablesDto } from '../dto/search-available-tables.dto';
 import { Public } from 'src/core/common/decorators/public.decorator';
-import { AuthJwtService } from 'src/core/security/jwt/auth-jwt.service';
-import type { Request } from 'express';
 import { TablesService } from '../services/tables.service';
 import { CreateTableTypeDto } from '../dto/table-type.dto';
 import { CreateRestaurantTableDto } from '../dto/restaurant-table.dto';
@@ -40,28 +38,7 @@ export class TablesController {
   constructor(
     private readonly tablesService: TablesService,
     private readonly tableLockService: TableLockService,
-    private readonly authJwtService: AuthJwtService,
   ) {}
-
-  private extractUserId(req: Request): string | undefined {
-    try {
-      const authHeader = req.headers.authorization;
-      if (authHeader && authHeader.startsWith('Bearer ')) {
-        const token = authHeader.substring(7);
-        const decoded = this.authJwtService.decodeToken(token) as { sub?: unknown } | null;
-        return typeof decoded?.sub === 'string' ? decoded.sub : undefined;
-      }
-      const cookies = req.cookies as Record<string, unknown> | undefined;
-      const cookieToken = typeof cookies?.accessToken === 'string' ? cookies.accessToken : undefined;
-      if (cookieToken) {
-        const decoded = this.authJwtService.decodeToken(cookieToken) as { sub?: unknown } | null;
-        return typeof decoded?.sub === 'string' ? decoded.sub : undefined;
-      }
-    } catch {
-      return undefined;
-    }
-    return undefined;
-  }
 
   @Post('types')
   @UseGuards(JwtAuthGuard, RolesGuard)
@@ -79,7 +56,7 @@ export class TablesController {
 
   @Get('types/:id')
   @ResponseMessage('Lấy chi tiết loại bàn thành công')
-  getTableTypeById(@Param('id') id: string) {
+  getTableTypeById(@Param('id', ParseUUIDPipe) id: string) {
     return this.tablesService.getTableTypeById(id);
   }
 
@@ -87,7 +64,7 @@ export class TablesController {
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.ADMIN)
   @ResponseMessage('Cập nhật loại bàn thành công')
-  updateTableType(@Param('id') id: string, @Body() dto: UpdateTableTypeDto) {
+  updateTableType(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateTableTypeDto) {
     return this.tablesService.updateTableType(id, dto);
   }
 
@@ -95,7 +72,7 @@ export class TablesController {
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.ADMIN)
   @ResponseMessage('Xóa loại bàn thành công')
-  deleteTableType(@Param('id') id: string) {
+  deleteTableType(@Param('id', ParseUUIDPipe) id: string) {
     return this.tablesService.deleteTableType(id);
   }
 
@@ -116,9 +93,14 @@ export class TablesController {
   }
 
   @Get()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.STAFF, Role.ADMIN)
   @ResponseMessage('Lấy danh sách bàn thành công')
-  getRestaurantTables(@Query() query: QueryRestaurantTableDto) {
-    return this.tablesService.getRestaurantTables(query);
+  getRestaurantTables(
+    @Query() query: QueryRestaurantTableDto,
+    @CurrentUser() user: ICurrentUser,
+  ) {
+    return this.tablesService.getRestaurantTables(query, user);
   }
 
   @Get('search-available')
@@ -127,9 +109,8 @@ export class TablesController {
   @ResponseMessage('Tìm kiếm bàn trống thành công')
   searchAvailableTables(
     @Query() dto: SearchAvailableTablesDto,
-    @Req() req: Request,
+    @CurrentUser('id') currentUserId?: string,
   ) {
-    const currentUserId = this.extractUserId(req);
     return this.tableLockService.searchAvailableTables(dto, currentUserId);
   }
 
@@ -138,7 +119,7 @@ export class TablesController {
   @Roles(Role.STAFF, Role.ADMIN)
   @ResponseMessage('Lấy dữ liệu xoay vòng và dọn dẹp bàn thành công')
   getTableTurnoverStats(
-    @Param('branchId') branchId: string,
+    @Param('branchId', ParseUUIDPipe) branchId: string,
     @CurrentUser() user: ICurrentUser,
   ) {
     return this.tablesService.getTableTurnoverStats(branchId, user);
@@ -150,7 +131,7 @@ export class TablesController {
   @ApiOperation({ summary: 'Dọn dẹp nhanh hàng loạt bàn đang dơ của chi nhánh' })
   @ResponseMessage('Dọn dẹp bàn thành công')
   bulkCleanTables(
-    @Param('branchId') branchId: string,
+    @Param('branchId', ParseUUIDPipe) branchId: string,
     @Body() dto: BulkCleanTablesDto,
     @CurrentUser() user: ICurrentUser,
   ) {
@@ -158,15 +139,25 @@ export class TablesController {
   }
 
   @Get('branch/:branchId')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.STAFF, Role.ADMIN)
   @ResponseMessage('Lấy danh sách bàn theo chi nhánh thành công')
-  getRestaurantTablesByBranch(@Param('branchId') branchId: string) {
-    return this.tablesService.getRestaurantTablesByBranch(branchId);
+  getRestaurantTablesByBranch(
+    @Param('branchId', ParseUUIDPipe) branchId: string,
+    @CurrentUser() user: ICurrentUser,
+  ) {
+    return this.tablesService.getRestaurantTablesByBranch(branchId, user);
   }
 
   @Get(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.STAFF, Role.ADMIN)
   @ResponseMessage('Lấy chi tiết bàn thành công')
-  getRestaurantTableById(@Param('id') id: string) {
-    return this.tablesService.getRestaurantTableById(id);
+  getRestaurantTableById(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: ICurrentUser,
+  ) {
+    return this.tablesService.getRestaurantTableById(id, user);
   }
 
   @Patch(':id/status')
@@ -174,7 +165,7 @@ export class TablesController {
   @Roles(Role.STAFF, Role.ADMIN)
   @ResponseMessage('Cập nhật trạng thái dọn dẹp / phục vụ của bàn thành công')
   updateTableStatus(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateTableStatusDto,
     @CurrentUser() user: ICurrentUser,
   ) {
@@ -186,7 +177,7 @@ export class TablesController {
   @Roles(Role.ADMIN)
   @ResponseMessage('Cập nhật bàn thành công')
   updateRestaurantTable(
-    @Param('id') id: string,
+    @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateRestaurantTableDto,
   ) {
     return this.tablesService.updateRestaurantTable(id, dto);
@@ -196,7 +187,7 @@ export class TablesController {
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.ADMIN)
   @ResponseMessage('Xóa bàn thành công')
-  deleteRestaurantTable(@Param('id') id: string) {
+  deleteRestaurantTable(@Param('id', ParseUUIDPipe) id: string) {
     return this.tablesService.deleteRestaurantTable(id);
   }
 }

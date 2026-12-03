@@ -1,6 +1,6 @@
 import {
   BadRequestException,
-  ForbiddenException,
+  ConflictException,
   Injectable,
   NotFoundException,
   Logger,
@@ -20,45 +20,23 @@ import {
   Role,
 } from '@prisma/client';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
+import { assertBranchAccess } from 'src/core/common/helpers/branch-access.helper';
 import { CreateOrderBatchDto } from '../dtos/create-order-batch.dto';
 import { CheckoutInvoiceDto } from '../dtos/checkout-invoice.dto';
 import { OpenTableSessionDto } from '../dtos/open-table-session.dto';
-import { generateInvoiceCode } from '../helpers/dine-in.helper';
+import {
+  ACTIVE_INVOICE_INCLUDE,
+  ACTIVE_INVOICE_STATUSES,
+  INVOICE_DETAIL_INCLUDE,
+  INVOICE_WITH_BATCHES_INCLUDE,
+  ORDER_BATCH_WITH_ITEMS_INCLUDE,
+  buildDineInOrderLines,
+  buildSeatedPreOrderItems,
+  generateInvoiceCode,
+  mapDineInMenuItems,
+} from '../helpers/dine-in.helper';
 import { generateTransactionCode } from 'src/modules/payments/helpers/payment-crypto.helper';
 import { computeBatchesFoodTotal } from 'src/modules/reservations/helpers/reservation-bill.helper';
-
-const ACTIVE_INVOICE_STATUSES: InvoiceStatus[] = [
-  InvoiceStatus.OPEN,
-  InvoiceStatus.PAYMENT_PENDING,
-];
-
-const ACTIVE_INVOICE_INCLUDE = {
-  table: { select: { id: true, tableNumber: true, floor: true } },
-  batches: {
-    orderBy: { batchNumber: 'asc' as const },
-    include: {
-      table: { select: { id: true, tableNumber: true, floor: true } },
-      items: {
-        include: {
-          menuItem: {
-            select: { id: true, name: true, price: true, imageUrl: true },
-          },
-        },
-        orderBy: { createdAt: 'asc' as const },
-      },
-    },
-  },
-  reservation: {
-    select: {
-      id: true,
-      reservationCode: true,
-      customerName: true,
-      customerPhone: true,
-      reservationTime: true,
-      guestCount: true,
-    },
-  },
-} satisfies Prisma.InvoiceInclude;
 
 @Injectable()
 export class DineInService {
@@ -69,6 +47,23 @@ export class DineInService {
     private readonly tablesGateway: TablesGateway,
     private readonly notificationsService: NotificationsService,
   ) {}
+
+  private async resolveActiveTable(tableId: string, maintenanceMsg: string, user?: ICurrentUser) {
+    const table = await this.prisma.restaurantTable.findUnique({
+      where: { id: tableId },
+      include: { branch: true },
+    });
+    if (!table || !table.isActive) {
+      throw new NotFoundException('Bàn ăn không tồn tại hoặc đã ngừng hoạt động.');
+    }
+    if (table.status === RestaurantTableStatus.MAINTENANCE) {
+      throw new BadRequestException(maintenanceMsg);
+    }
+    if (user) {
+      assertBranchAccess(user, table.branchId, 'Bạn không có quyền thao tác trên bàn của chi nhánh khác.');
+    }
+    return table;
+  }
 
   private async findActiveInvoiceByTable(tableId: string) {
     return this.prisma.invoice.findFirst({
@@ -107,6 +102,9 @@ export class DineInService {
     if (!table || !table.isActive) {
       throw new NotFoundException('Bàn ăn không tồn tại hoặc đã ngừng hoạt động.');
     }
+    if (table.status === RestaurantTableStatus.MAINTENANCE) {
+      throw new BadRequestException('Bàn ăn hiện đang bảo trì, không thể phục vụ.');
+    }
 
     // 1. Tìm hóa đơn đang mở trên bàn; nếu chưa có nhưng có lượt đặt bàn SEATED -> tự mở hóa đơn & đồng bộ món đặt trước xuống Bếp
     const activeInvoice =
@@ -119,6 +117,7 @@ export class DineInService {
         branchId: table.branchId,
         isActive: true,
         isAvailable: true,
+        menuItem: { isActive: true },
       },
       include: {
         menuItem: {
@@ -130,20 +129,7 @@ export class DineInService {
       },
     });
 
-    const menu = branchMenuItems.map((bmi) => {
-      const price = bmi.priceOverride !== null ? Number(bmi.priceOverride) : Number(bmi.menuItem.price);
-      return {
-        id: bmi.menuItemId,
-        name: bmi.menuItem.name,
-        description: bmi.menuItem.description,
-        price,
-        originalPrice: bmi.menuItem.originalPrice ? Number(bmi.menuItem.originalPrice) : null,
-        imageUrl: bmi.menuItem.imageUrl,
-        isFeatured: bmi.menuItem.isFeatured,
-        preparationTime: bmi.menuItem.preparationTime,
-        category: bmi.menuItem.category,
-      };
-    });
+    const menu = mapDineInMenuItems(branchMenuItems);
 
     return {
       table: {
@@ -164,75 +150,101 @@ export class DineInService {
    * Mở phiên ăn mới (Invoice) cho bàn (dành cho khách vãng lai hoặc phục vụ mở bàn chủ động)
    */
   async openTableSession(tableId: string, dto: OpenTableSessionDto, user?: ICurrentUser) {
-    const table = await this.prisma.restaurantTable.findUnique({
-      where: { id: tableId },
-      include: { branch: true },
-    });
-
-    if (!table || !table.isActive) {
-      throw new NotFoundException('Bàn ăn không tồn tại hoặc đã ngừng hoạt động.');
-    }
-
-    if (user && user.role === Role.STAFF && user.branchId && table.branchId !== user.branchId) {
-      throw new ForbiddenException('Bạn không có quyền thao tác trên bàn của chi nhánh khác.');
-    }
-
-    // Kiểm tra xem bàn đã có hóa đơn đang mở chưa
-    const existing = await this.prisma.invoice.findFirst({
-      where: {
-        tableId,
-        status: { in: [InvoiceStatus.OPEN, InvoiceStatus.PAYMENT_PENDING] },
-      },
-    });
-
-    if (existing) {
-      return existing;
-    }
+    const table = await this.resolveActiveTable(
+      tableId,
+      'Bàn ăn hiện đang bảo trì, không thể mở phiên.',
+      user,
+    );
 
     const invoiceCode = generateInvoiceCode();
 
-    const invoice = await this.prisma.$transaction(async (tx) => {
-      const created = await tx.invoice.create({
-        data: {
-          invoiceCode,
-          branchId: table.branchId,
-          tableId,
-          reservationId: dto.reservationId || null,
-          userId: user?.id || null,
-          customerName: dto.customerName?.trim() || 'Khách tại bàn',
-          customerPhone: dto.customerPhone?.trim() || null,
-          guestCount: dto.guestCount || 1,
-          notes: dto.notes?.trim() || null,
-          status: InvoiceStatus.OPEN,
-        },
-        include: {
-          table: true,
-          branch: true,
-        },
-      });
-
-      if (table.status === RestaurantTableStatus.AVAILABLE) {
-        await tx.restaurantTable.update({
-          where: { id: tableId },
-          data: {
-            status: RestaurantTableStatus.OCCUPIED,
-            note: `Khách ${created.customerName} đang ngồi ăn (${invoiceCode})`,
-          },
-        });
-      }
-
-      return created;
-    });
-
+    let invoice: Awaited<ReturnType<Prisma.TransactionClient['invoice']['create']>>;
+    let isNewlyCreated = false;
     try {
-      this.tablesGateway.notifyTableStatusChanged(table.branchId, {
-        id: table.id,
-        status: RestaurantTableStatus.OCCUPIED,
-        tableNumber: table.tableNumber,
-        note: `Khách ${invoice.customerName} đang ngồi ăn`,
-      });
-    } catch {
-      // Bỏ qua lỗi socket
+      const txResult = await this.prisma.$transaction(
+        async (tx) => {
+          const existing = await tx.invoice.findFirst({
+            where: {
+              tableId,
+              status: { in: ACTIVE_INVOICE_STATUSES },
+            },
+          });
+          if (existing) {
+            return { record: existing, createdNew: false };
+          }
+
+          if (dto.reservationId) {
+            const validReservation = await tx.reservation.findFirst({
+              where: {
+                id: dto.reservationId,
+                branchId: table.branchId,
+                status: { in: [ReservationStatus.CONFIRMED, ReservationStatus.SEATED] },
+                OR: [{ tableId }, { reservationTables: { some: { tableId } } }],
+              },
+              select: { id: true },
+            });
+            if (!validReservation) {
+              throw new BadRequestException('Đơn đặt bàn không hợp lệ hoặc không gắn với bàn này.');
+            }
+          }
+
+          const created = await tx.invoice.create({
+            data: {
+              invoiceCode,
+              branchId: table.branchId,
+              tableId,
+              reservationId: dto.reservationId || null,
+              userId: user?.id || null,
+              customerName: dto.customerName?.trim() || 'Khách tại bàn',
+              customerPhone: dto.customerPhone?.trim() || null,
+              guestCount: dto.guestCount || 1,
+              notes: dto.notes?.trim() || null,
+              status: InvoiceStatus.OPEN,
+            },
+            include: {
+              table: true,
+              branch: true,
+            },
+          });
+
+          if (table.status === RestaurantTableStatus.AVAILABLE) {
+            await tx.restaurantTable.update({
+              where: { id: tableId },
+              data: {
+                status: RestaurantTableStatus.OCCUPIED,
+                note: `Khách ${created.customerName} đang ngồi ăn (${invoiceCode})`,
+              },
+            });
+          }
+
+          return { record: created, createdNew: true };
+        },
+        {
+          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+          maxWait: 10000,
+          timeout: 15000,
+        },
+      );
+      invoice = txResult.record;
+      isNewlyCreated = txResult.createdNew;
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2034') {
+        throw new ConflictException('Phiên bàn đang được mở đồng thời, vui lòng thử lại.');
+      }
+      throw err;
+    }
+
+    if (isNewlyCreated) {
+      try {
+        this.tablesGateway.notifyTableStatusChanged(table.branchId, {
+          id: table.id,
+          status: RestaurantTableStatus.OCCUPIED,
+          tableNumber: table.tableNumber,
+          note: `Khách ${invoice.customerName} đang ngồi ăn`,
+        });
+      } catch {
+        // Bỏ qua lỗi socket
+      }
     }
 
     return invoice;
@@ -250,18 +262,11 @@ export class DineInService {
       throw new BadRequestException('Vui lòng chọn ít nhất 1 món ăn.');
     }
 
-    const table = await this.prisma.restaurantTable.findUnique({
-      where: { id: tableId },
-      include: { branch: true },
-    });
-
-    if (!table || !table.isActive) {
-      throw new NotFoundException('Bàn ăn không tồn tại hoặc đã ngừng hoạt động.');
-    }
-
-    if (user && user.role === Role.STAFF && user.branchId && table.branchId !== user.branchId) {
-      throw new ForbiddenException('Bạn không có quyền thao tác trên bàn của chi nhánh khác.');
-    }
+    const table = await this.resolveActiveTable(
+      tableId,
+      'Bàn ăn hiện đang bảo trì, không thể gọi món.',
+      user,
+    );
 
     // Tìm hóa đơn đang mở (ưu tiên hóa đơn gắn với lượt đặt bàn SEATED nếu chưa mở), nếu vẫn chưa có thì tạo phiên vãng lai
     let invoice = await this.prisma.invoice.findFirst({
@@ -294,98 +299,94 @@ export class DineInService {
         menuItemId: { in: itemIds },
         isActive: true,
         isAvailable: true,
+        menuItem: { isActive: true },
       },
       include: { menuItem: true },
     });
 
-    const priceMap = new Map<string, { unitPrice: number; name: string }>();
-    for (const bmi of branchMenuItems) {
-      const price = bmi.priceOverride !== null ? Number(bmi.priceOverride) : Number(bmi.menuItem.price);
-      priceMap.set(bmi.menuItemId, { unitPrice: price, name: bmi.menuItem.name });
-    }
-
-    let batchTotal = 0;
-    const orderLines: { menuItemId: string; quantity: number; unitPrice: number; subtotal: number; note?: string | null }[] = [];
-
-    for (const item of dto.items) {
-      const itemInfo = priceMap.get(item.menuItemId);
-      if (!itemInfo) {
-        throw new BadRequestException(
-          `Món ăn có ID ${item.menuItemId} không kinh doanh hoặc tạm hết hàng tại chi nhánh này.`,
-        );
-      }
-      const lineSubtotal = itemInfo.unitPrice * item.quantity;
-      batchTotal += lineSubtotal;
-      orderLines.push({
-        menuItemId: item.menuItemId,
-        quantity: item.quantity,
-        unitPrice: itemInfo.unitPrice,
-        subtotal: lineSubtotal,
-        note: item.note?.trim() || null,
-      });
-    }
+    const { batchTotal, orderLines } = buildDineInOrderLines(dto.items, branchMenuItems);
 
     const orderedByRole = user?.role || Role.USER;
 
-    // Ghi nhận đợt gọi món trong transaction
-    const result = await this.prisma.$transaction(async (tx) => {
-      const currentBatchesCount = await tx.orderBatch.count({
-        where: { invoiceId: invoice.id },
-      });
+    // Ghi nhận đợt gọi món trong Serializable transaction để tránh trùng batchNumber hoặc ghi vào hóa đơn đã đóng
+    const targetInvoiceId = invoice.id;
+    let result: {
+      batch: Prisma.OrderBatchGetPayload<{ include: typeof ORDER_BATCH_WITH_ITEMS_INCLUDE }> | null;
+      updatedInvoice: Prisma.InvoiceGetPayload<Record<string, never>>;
+    };
+    try {
+      result = await this.prisma.$transaction(
+        async (tx) => {
+          const activeInv = await tx.invoice.findFirst({
+            where: { id: targetInvoiceId, status: { in: ACTIVE_INVOICE_STATUSES } },
+            select: { id: true },
+          });
+          if (!activeInv) {
+            throw new BadRequestException('Hóa đơn bàn vừa được đóng hoặc thanh toán, không thể gọi thêm món.');
+          }
 
-      const nextBatchNumber = currentBatchesCount + 1;
+          const maxBatch = await tx.orderBatch.aggregate({
+            where: { invoiceId: targetInvoiceId },
+            _max: { batchNumber: true },
+          });
+          const nextBatchNumber = (maxBatch._max.batchNumber ?? 0) + 1;
 
-      const batch = await tx.orderBatch.create({
-        data: {
-          batchNumber: nextBatchNumber,
-          invoiceId: invoice.id,
-          branchId: table.branchId,
-          tableId,
-          orderedByRole,
-          note: dto.note?.trim() || null,
-        },
-      });
-
-      await tx.orderItem.createMany({
-        data: orderLines.map((line) => ({
-          ...line,
-          batchId: batch.id,
-          status: KitchenItemStatus.QUEUED,
-        })),
-      });
-
-      const updatedInvoice = await tx.invoice.update({
-        where: { id: invoice.id },
-        data: {
-          subtotal: { increment: batchTotal },
-          finalAmount: { increment: batchTotal },
-        },
-      });
-
-      if (table.status !== RestaurantTableStatus.OCCUPIED) {
-        await tx.restaurantTable.update({
-          where: { id: tableId },
-          data: { status: RestaurantTableStatus.OCCUPIED },
-        });
-      }
-
-      const fullBatch = await tx.orderBatch.findUnique({
-        where: { id: batch.id },
-        include: {
-          table: { select: { id: true, tableNumber: true, floor: true } },
-          items: {
-            include: {
-              menuItem: { select: { id: true, name: true, imageUrl: true } },
+          const batch = await tx.orderBatch.create({
+            data: {
+              batchNumber: nextBatchNumber,
+              invoiceId: targetInvoiceId,
+              branchId: table.branchId,
+              tableId,
+              orderedByRole,
+              note: dto.note?.trim() || null,
             },
-          },
-        },
-      });
+          });
 
-      return {
-        batch: fullBatch,
-        updatedInvoice,
-      };
-    });
+          await tx.orderItem.createMany({
+            data: orderLines.map((line) => ({
+              ...line,
+              batchId: batch.id,
+              status: KitchenItemStatus.QUEUED,
+            })),
+          });
+
+          const updatedInvoice = await tx.invoice.update({
+            where: { id: targetInvoiceId },
+            data: {
+              subtotal: { increment: batchTotal },
+              finalAmount: { increment: batchTotal },
+            },
+          });
+
+          if (table.status !== RestaurantTableStatus.OCCUPIED) {
+            await tx.restaurantTable.update({
+              where: { id: tableId },
+              data: { status: RestaurantTableStatus.OCCUPIED },
+            });
+          }
+
+          const fullBatch = await tx.orderBatch.findUnique({
+            where: { id: batch.id },
+            include: ORDER_BATCH_WITH_ITEMS_INCLUDE,
+          });
+
+          return {
+            batch: fullBatch,
+            updatedInvoice,
+          };
+        },
+        {
+          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+          maxWait: 10000,
+          timeout: 15000,
+        },
+      );
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2034') {
+        throw new ConflictException('Đợt gọi món đang được xử lý đồng thời, vui lòng thử lại.');
+      }
+      throw err;
+    }
 
     // Phát sóng WebSocket thời gian thực:
     // 1. Xuống màn hình Bếp chi nhánh
@@ -450,13 +451,21 @@ export class DineInService {
       throw new BadRequestException('Bàn ăn hiện không có hóa đơn nào đang mở để thanh toán.');
     }
 
-    const updated = await this.prisma.invoice.update({
-      where: { id: invoice.id },
-      data: { status: InvoiceStatus.PAYMENT_PENDING },
-      include: {
-        table: true,
-        batches: { include: { items: { include: { menuItem: true } } } },
-      },
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const claim = await tx.invoice.updateMany({
+        where: {
+          id: invoice.id,
+          status: { in: ACTIVE_INVOICE_STATUSES },
+        },
+        data: { status: InvoiceStatus.PAYMENT_PENDING },
+      });
+      if (claim.count !== 1) {
+        throw new BadRequestException('Hóa đơn bàn vừa được đóng hoặc thay đổi trạng thái.');
+      }
+      return tx.invoice.findUniqueOrThrow({
+        where: { id: invoice.id },
+        include: INVOICE_WITH_BATCHES_INCLUDE,
+      });
     });
 
     try {
@@ -510,116 +519,181 @@ export class DineInService {
       throw new NotFoundException('Không tìm thấy hóa đơn cần thanh toán.');
     }
 
-    if (user.role === Role.STAFF && user.branchId && invoice.branchId !== user.branchId) {
-      throw new ForbiddenException('Bạn chỉ có quyền thanh toán hóa đơn của chi nhánh mình.');
-    }
+    assertBranchAccess(user, invoice.branchId, 'Bạn chỉ có quyền thanh toán hóa đơn của chi nhánh mình.');
 
     if (invoice.status === InvoiceStatus.PAID || invoice.status === InvoiceStatus.CANCELLED) {
       throw new BadRequestException('Hóa đơn này đã được thanh toán hoặc đã bị hủy trước đó.');
     }
 
-    const subtotal =
-      invoice.batches.length > 0
-        ? computeBatchesFoodTotal(invoice.batches)
-        : Number(invoice.subtotal);
     const discountAmount = dto.discountAmount || 0;
-    const finalAmount = Math.max(0, subtotal - discountAmount);
     const now = new Date();
 
-    const { updatedInvoice, updatedReservation, settlementTx } = await this.prisma.$transaction(
-      async (tx) => {
-        const inv = await tx.invoice.update({
-          where: { id: invoiceId },
-          data: {
-            status: InvoiceStatus.PAID,
-            paymentMethod: dto.paymentMethod,
-            subtotal,
-            discountAmount,
-            finalAmount,
-            notes: dto.notes?.trim() || invoice.notes,
-            closedAt: now,
-          },
-          include: {
-            table: true,
-            batches: { include: { items: { include: { menuItem: true } } } },
-          },
-        });
+    let updatedInvoice: Prisma.InvoiceGetPayload<{
+      include: typeof INVOICE_WITH_BATCHES_INCLUDE;
+    }>;
+    let updatedReservation: {
+      id: string;
+      status: ReservationStatus;
+      userId: string | null;
+    } | null;
+    let settlementTx: {
+      transactionCode: string;
+      provider: PaymentProvider;
+      amount: number;
+    } | null;
+    let finalAmount = 0;
 
-        // Chuyển bàn sang DIRTY để đưa vào hàng chờ dọn
-        await tx.restaurantTable.update({
-          where: { id: invoice.tableId },
-          data: {
-            status: RestaurantTableStatus.DIRTY,
-            note: `Khách vừa thanh toán xong (${invoice.invoiceCode})`,
-          },
-        });
-
-        let completedReservation: {
-          id: string;
-          status: ReservationStatus;
-          userId: string | null;
-        } | null = null;
-        let recordedSettlement: {
-          transactionCode: string;
-          provider: PaymentProvider;
-          amount: number;
-        } | null = null;
-
-        // Nếu hóa đơn này gắn với đơn đặt bàn SEATED -> ghi nhận quyết toán còn lại (sau khi trừ cọc) & chuyển đơn đặt bàn sang COMPLETED
-        if (invoice.reservationId) {
-          const paidTransactions = await tx.paymentTransaction.findMany({
+    try {
+      const txResult = await this.prisma.$transaction(
+        async (tx) => {
+          const claim = await tx.invoice.updateMany({
             where: {
-              reservationId: invoice.reservationId,
-              status: PaymentStatus.SUCCESS,
+              id: invoiceId,
+              status: { in: ACTIVE_INVOICE_STATUSES },
             },
-            select: { purpose: true, amount: true },
+            data: { status: InvoiceStatus.PAID },
           });
-
-          const alreadyPaid = paidTransactions.reduce((sum, p) => sum + Number(p.amount), 0);
-          const remainingToPay = Math.max(0, finalAmount - alreadyPaid);
-
-          if (remainingToPay > 0) {
-            const normalizedProvider =
-              dto.paymentMethod === 'MOMO'
-                ? PaymentProvider.MOMO
-                : dto.paymentMethod === 'SEPAY'
-                  ? PaymentProvider.SEPAY
-                  : PaymentProvider.CASH;
-            const transactionCode = generateTransactionCode(normalizedProvider);
-
-            await tx.paymentTransaction.create({
-              data: {
-                transactionCode,
-                provider: normalizedProvider,
-                purpose: PaymentPurpose.RESERVATION_SETTLEMENT,
-                status: PaymentStatus.SUCCESS,
-                amount: remainingToPay,
-                reservationId: invoice.reservationId,
-                userId: invoice.reservation?.userId ?? null,
-                paidAt: now,
-                expiresAt: now,
-              },
-            });
-            recordedSettlement = {
-              transactionCode,
-              provider: normalizedProvider,
-              amount: remainingToPay,
-            };
+          if (claim.count !== 1) {
+            throw new ConflictException('Hóa đơn này vừa được thanh toán hoặc thay đổi trạng thái.');
           }
 
-          completedReservation = await tx.reservation.update({
-            where: { id: invoice.reservationId },
-            data: { status: ReservationStatus.COMPLETED },
+          const lockedInvoice = await tx.invoice.findUniqueOrThrow({
+            where: { id: invoiceId },
+            include: {
+              reservation: true,
+              batches: { include: { items: true } },
+            },
           });
-        }
 
-        return {
-          updatedInvoice: inv,
-          updatedReservation: completedReservation,
-          settlementTx: recordedSettlement,
-        };
-      },
-    );
+          const subtotal =
+            lockedInvoice.batches.length > 0
+              ? computeBatchesFoodTotal(lockedInvoice.batches)
+              : Number(lockedInvoice.subtotal);
+          finalAmount = Math.max(0, subtotal - discountAmount);
+
+          const inv = await tx.invoice.update({
+            where: { id: invoiceId },
+            data: {
+              paymentMethod: dto.paymentMethod,
+              subtotal,
+              discountAmount,
+              finalAmount,
+              notes: dto.notes?.trim() || lockedInvoice.notes,
+              closedAt: now,
+            },
+            include: INVOICE_WITH_BATCHES_INCLUDE,
+          });
+
+          await tx.restaurantTable.update({
+            where: { id: lockedInvoice.tableId },
+            data: {
+              status: RestaurantTableStatus.DIRTY,
+              note: `Khách vừa thanh toán xong (${lockedInvoice.invoiceCode})`,
+            },
+          });
+
+          let completedReservation: {
+            id: string;
+            status: ReservationStatus;
+            userId: string | null;
+          } | null = null;
+          let recordedSettlement: {
+            transactionCode: string;
+            provider: PaymentProvider;
+            amount: number;
+          } | null = null;
+
+          if (lockedInvoice.reservationId) {
+            await tx.paymentTransaction.updateMany({
+              where: {
+                reservationId: lockedInvoice.reservationId,
+                status: PaymentStatus.PENDING,
+              },
+              data: { status: PaymentStatus.EXPIRED },
+            });
+
+            const paidTransactions = await tx.paymentTransaction.findMany({
+              where: {
+                reservationId: lockedInvoice.reservationId,
+                status: PaymentStatus.SUCCESS,
+              },
+              select: { purpose: true, amount: true },
+            });
+
+            const alreadyPaid = paidTransactions.reduce((sum, p) => sum + Number(p.amount), 0);
+            const remainingToPay = Math.max(0, finalAmount - alreadyPaid);
+
+            if (remainingToPay > 0) {
+              const normalizedProvider =
+                dto.paymentMethod === 'MOMO'
+                  ? PaymentProvider.MOMO
+                  : dto.paymentMethod === 'SEPAY'
+                    ? PaymentProvider.SEPAY
+                    : PaymentProvider.CASH;
+              const transactionCode = generateTransactionCode(normalizedProvider);
+
+              await tx.paymentTransaction.create({
+                data: {
+                  transactionCode,
+                  provider: normalizedProvider,
+                  purpose: PaymentPurpose.RESERVATION_SETTLEMENT,
+                  status: PaymentStatus.SUCCESS,
+                  amount: remainingToPay,
+                  reservationId: lockedInvoice.reservationId,
+                  userId: lockedInvoice.reservation?.userId ?? null,
+                  paidAt: now,
+                  expiresAt: now,
+                },
+              });
+              recordedSettlement = {
+                transactionCode,
+                provider: normalizedProvider,
+                amount: remainingToPay,
+              };
+            }
+
+            const resClaim = await tx.reservation.updateMany({
+              where: {
+                id: lockedInvoice.reservationId,
+                status: {
+                  in: [
+                    ReservationStatus.PENDING,
+                    ReservationStatus.CONFIRMED,
+                    ReservationStatus.SEATED,
+                  ],
+                },
+              },
+              data: { status: ReservationStatus.COMPLETED },
+            });
+            if (resClaim.count > 0) {
+              completedReservation = await tx.reservation.findUnique({
+                where: { id: lockedInvoice.reservationId },
+                select: { id: true, status: true, userId: true },
+              });
+            }
+          }
+
+          return {
+            updatedInvoice: inv,
+            updatedReservation: completedReservation,
+            settlementTx: recordedSettlement,
+          };
+        },
+        {
+          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+          maxWait: 10000,
+          timeout: 15000,
+        },
+      );
+      updatedInvoice = txResult.updatedInvoice;
+      updatedReservation = txResult.updatedReservation;
+      settlementTx = txResult.settlementTx;
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2034') {
+        throw new ConflictException('Hóa đơn đang được xử lý đồng thời, vui lòng thử lại.');
+      }
+      throw err;
+    }
 
     const dirtySince = Date.now();
     try {
@@ -638,10 +712,6 @@ export class DineInService {
       });
 
       if (updatedReservation && invoice.reservationId) {
-        this.tablesGateway.server?.to(`branch:${invoice.branchId}`).emit('reservation:statusChanged', {
-          id: invoice.reservationId,
-          status: ReservationStatus.COMPLETED,
-        });
         this.tablesGateway.notifyReservationUpdated(invoice.branchId, updatedReservation);
       }
 
@@ -662,28 +732,21 @@ export class DineInService {
     return updatedInvoice;
   }
 
-  async getInvoiceById(invoiceId: string) {
+  async getInvoiceById(invoiceId: string, user?: ICurrentUser) {
     const invoice = await this.prisma.invoice.findUnique({
       where: { id: invoiceId },
-      include: {
-        table: true,
-        branch: true,
-        batches: {
-          orderBy: { batchNumber: 'asc' },
-          include: {
-            items: {
-              include: { menuItem: true },
-              orderBy: { createdAt: 'asc' },
-            },
-          },
-        },
-        reservation: true,
-      },
+      include: INVOICE_DETAIL_INCLUDE,
     });
 
     if (!invoice) {
       throw new NotFoundException('Không tìm thấy hóa đơn.');
     }
+
+    assertBranchAccess(
+      user,
+      invoice.branchId,
+      'Bạn chỉ có quyền xem hóa đơn thuộc chi nhánh của mình.',
+    );
 
     return invoice;
   }
@@ -700,14 +763,19 @@ export class DineInService {
 
     const table = await this.prisma.restaurantTable.findUnique({
       where: { id: tableId },
-      select: { id: true, branchId: true, tableNumber: true, floor: true },
+      select: { id: true, branchId: true, tableNumber: true, floor: true, status: true, isActive: true },
     });
-    if (!table) return null;
+    if (!table || !table.isActive || table.status === RestaurantTableStatus.MAINTENANCE) {
+      return null;
+    }
 
     const seatedReservation = await this.prisma.reservation.findFirst({
-      where: reservationId
-        ? { id: reservationId, tableId, status: ReservationStatus.SEATED }
-        : { tableId, status: ReservationStatus.SEATED },
+      where: {
+        ...(reservationId ? { id: reservationId } : {}),
+        branchId: table.branchId,
+        status: ReservationStatus.SEATED,
+        OR: [{ tableId }, { reservationTables: { some: { tableId } } }],
+      },
       orderBy: { updatedAt: 'desc' },
       include: {
         orders: {
@@ -720,84 +788,90 @@ export class DineInService {
 
     const invoiceCode = generateInvoiceCode();
 
-    let preOrderSubtotal = 0;
-    const ordersList = seatedReservation.orders || [];
-    const preOrderItems = ordersList.map((o) => {
-      const price = Number(o.unitPrice);
-      const subtotal = price * o.quantity;
-      preOrderSubtotal += subtotal;
-      return {
-        menuItemId: o.menuItemId,
-        quantity: o.quantity,
-        unitPrice: price,
-        subtotal,
-        note: o.note || 'Món đặt trước khi giữ chỗ',
-      };
-    });
+    const { preOrderSubtotal, preOrderItems } = buildSeatedPreOrderItems(
+      seatedReservation.orders || [],
+    );
 
-    const { invoice, createdBatch } = await this.prisma.$transaction(async (tx) => {
-      // Bảo vệ chống tạo trùng khi 2 request đến đồng thời
-      const concurrent = await tx.invoice.findFirst({
-        where: {
-          tableId,
-          status: { in: ACTIVE_INVOICE_STATUSES },
+    let invoice: Awaited<ReturnType<DineInService['findActiveInvoiceByTable']>> | null = null;
+    let createdBatch: NonNullable<Awaited<ReturnType<DineInService['findActiveInvoiceByTable']>>>['batches'][number] | null = null;
+    try {
+      const txResult = await this.prisma.$transaction(
+        async (tx) => {
+          const concurrent = await tx.invoice.findFirst({
+            where: {
+              tableId,
+              status: { in: ACTIVE_INVOICE_STATUSES },
+            },
+            include: ACTIVE_INVOICE_INCLUDE,
+          });
+          if (concurrent) {
+            return { invoice: concurrent, createdBatch: null };
+          }
+
+          const inv = await tx.invoice.create({
+            data: {
+              invoiceCode,
+              branchId: table.branchId,
+              tableId: table.id,
+              reservationId: seatedReservation.id,
+              userId: seatedReservation.userId || null,
+              customerName: seatedReservation.customerName,
+              customerPhone: seatedReservation.customerPhone,
+              guestCount: seatedReservation.guestCount,
+              subtotal: preOrderSubtotal,
+              finalAmount: preOrderSubtotal,
+              status: InvoiceStatus.OPEN,
+            },
+          });
+
+          let batch1Id: string | null = null;
+          if (preOrderItems.length > 0) {
+            const batch = await tx.orderBatch.create({
+              data: {
+                batchNumber: 1,
+                invoiceId: inv.id,
+                branchId: table.branchId,
+                tableId: table.id,
+                orderedByRole: Role.USER,
+                note: 'Đợt 1 (Món đặt trước)',
+              },
+            });
+            batch1Id = batch.id;
+
+            await tx.orderItem.createMany({
+              data: preOrderItems.map((item) => ({
+                ...item,
+                batchId: batch.id,
+                status: KitchenItemStatus.QUEUED,
+              })),
+            });
+          }
+
+          const fullInvoice = await tx.invoice.findUnique({
+            where: { id: inv.id },
+            include: ACTIVE_INVOICE_INCLUDE,
+          });
+
+          const batch1 = batch1Id
+            ? fullInvoice?.batches.find((b) => b.id === batch1Id) || null
+            : null;
+
+          return { invoice: fullInvoice, createdBatch: batch1 };
         },
-        include: ACTIVE_INVOICE_INCLUDE,
-      });
-      if (concurrent) {
-        return { invoice: concurrent, createdBatch: null };
-      }
-
-      const inv = await tx.invoice.create({
-        data: {
-          invoiceCode,
-          branchId: table.branchId,
-          tableId: table.id,
-          reservationId: seatedReservation.id,
-          userId: seatedReservation.userId || null,
-          customerName: seatedReservation.customerName,
-          customerPhone: seatedReservation.customerPhone,
-          guestCount: seatedReservation.guestCount,
-          subtotal: preOrderSubtotal,
-          finalAmount: preOrderSubtotal,
-          status: InvoiceStatus.OPEN,
+        {
+          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+          maxWait: 10000,
+          timeout: 15000,
         },
-      });
-
-      let batch1Id: string | null = null;
-      if (preOrderItems.length > 0) {
-        const batch = await tx.orderBatch.create({
-          data: {
-            batchNumber: 1,
-            invoiceId: inv.id,
-            branchId: table.branchId,
-            tableId: table.id,
-            orderedByRole: Role.USER,
-            note: 'Đợt 1 (Món đặt trước)',
-          },
-        });
-        batch1Id = batch.id;
-
-        await tx.orderItem.createMany({
-          data: preOrderItems.map((item) => ({
-            ...item,
-            batchId: batch.id,
-            status: KitchenItemStatus.QUEUED,
-          })),
-        });
+      );
+      invoice = txResult.invoice;
+      createdBatch = txResult.createdBatch;
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2034') {
+        return this.findActiveInvoiceByTable(tableId);
       }
-
-      const fullInvoice = await tx.invoice.findUnique({
-        where: { id: inv.id },
-        include: ACTIVE_INVOICE_INCLUDE,
-      });
-
-      const batch1 = batch1Id
-        ? fullInvoice?.batches.find((b) => b.id === batch1Id) || null
-        : null;
-
-      return { invoice: fullInvoice, createdBatch: batch1 };
-    });
+      throw err;
+    }
 
     if (invoice) {
       try {
@@ -844,36 +918,60 @@ export class DineInService {
     reservationId: string,
     outcome: 'COMPLETED' | 'CANCELLED',
   ) {
-    const openInvoices = await this.prisma.invoice.findMany({
-      where: {
-        reservationId,
-        status: { in: ACTIVE_INVOICE_STATUSES },
-      },
-      include: { batches: { select: { id: true } } },
-    });
-
-    for (const inv of openInvoices) {
-      const nextStatus =
-        outcome === 'COMPLETED' && inv.batches.length > 0
-          ? InvoiceStatus.PAID
-          : InvoiceStatus.CANCELLED;
-
-      const updated = await this.prisma.invoice.update({
-        where: { id: inv.id },
-        data: {
-          status: nextStatus,
-          ...(nextStatus === InvoiceStatus.PAID && !inv.paymentMethod
-            ? { paymentMethod: 'CASH' }
-            : {}),
-          closedAt: new Date(),
+    const closedList = await this.prisma.$transaction(async (tx) => {
+      const openInvoices = await tx.invoice.findMany({
+        where: {
+          reservationId,
+          status: { in: ACTIVE_INVOICE_STATUSES },
         },
+        include: { batches: { select: { id: true } } },
       });
 
+      const results: Array<{
+        id: string;
+        branchId: string;
+        tableId: string;
+        invoiceCode: string;
+        finalAmount: number;
+      }> = [];
+      const now = new Date();
+
+      for (const inv of openInvoices) {
+        const nextStatus =
+          outcome === 'COMPLETED' && inv.batches.length > 0
+            ? InvoiceStatus.PAID
+            : InvoiceStatus.CANCELLED;
+
+        const claim = await tx.invoice.updateMany({
+          where: { id: inv.id, status: { in: ACTIVE_INVOICE_STATUSES } },
+          data: {
+            status: nextStatus,
+            ...(nextStatus === InvoiceStatus.PAID && !inv.paymentMethod
+              ? { paymentMethod: 'CASH' }
+              : {}),
+            closedAt: now,
+          },
+        });
+        if (claim.count > 0) {
+          results.push({
+            id: inv.id,
+            branchId: inv.branchId,
+            tableId: inv.tableId,
+            invoiceCode: inv.invoiceCode,
+            finalAmount: Number(inv.finalAmount),
+          });
+        }
+      }
+
+      return results;
+    });
+
+    for (const closedInv of closedList) {
       try {
-        this.tablesGateway.notifyTableInvoiceClosed(inv.branchId, inv.tableId, {
-          invoiceId: updated.id,
-          invoiceCode: updated.invoiceCode,
-          finalAmount: Number(updated.finalAmount),
+        this.tablesGateway.notifyTableInvoiceClosed(closedInv.branchId, closedInv.tableId, {
+          invoiceId: closedInv.id,
+          invoiceCode: closedInv.invoiceCode,
+          finalAmount: closedInv.finalAmount,
         });
       } catch {
         // Bỏ qua lỗi socket

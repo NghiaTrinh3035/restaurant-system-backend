@@ -1,6 +1,31 @@
 import * as crypto from 'crypto';
+import type Redis from 'ioredis';
 
 const VIETNAM_TIMEZONE = 'Asia/Ho_Chi_Minh';
+export const PAYMENT_EXPIRY_MINUTES = 15;
+const PAYMENT_LOCK_TTL_MS = 15000;
+const RELEASE_LOCK_LUA =
+  "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+
+export async function acquirePaymentLock(redis: Redis, lockKey: string): Promise<string | null> {
+  const lockValue = crypto.randomUUID();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const acquired = await redis.set(lockKey, lockValue, 'PX', PAYMENT_LOCK_TTL_MS, 'NX');
+    if (acquired === 'OK') {
+      return lockValue;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  return null;
+}
+
+export async function releasePaymentLock(
+  redis: Redis,
+  lockKey: string,
+  lockValue: string,
+): Promise<void> {
+  await redis.eval(RELEASE_LOCK_LUA, 1, lockKey, lockValue);
+}
 
 export function hmacSha256Hex(secret: string, data: string): string {
   return crypto.createHmac('sha256', secret).update(data, 'utf8').digest('hex');

@@ -4,6 +4,7 @@ import {
   Post,
   Patch,
   Param,
+  ParseUUIDPipe,
   Query,
   Body,
   UseGuards,
@@ -39,7 +40,7 @@ export class BranchMenuController {
   @ApiOperation({ summary: 'Khách hàng xem thực đơn chi nhánh (chỉ món đang hoạt động)' })
   @ResponseMessage('Lấy thực đơn chi nhánh thành công.')
   getPublicBranchMenu(
-    @Param('branchId') branchId: string,
+    @Param('branchId', ParseUUIDPipe) branchId: string,
     @Query() query: QueryBranchMenuDto,
   ) {
     query.isActive = true;
@@ -58,7 +59,7 @@ export class BranchMenuController {
   @ApiOperation({ summary: 'Lấy thực đơn chi nhánh (Admin / Nhân viên)' })
   @ResponseMessage('Lấy thực đơn chi nhánh thành công.')
   getBranchMenu(
-    @Param('branchId') branchId: string,
+    @Param('branchId', ParseUUIDPipe) branchId: string,
     @Query() query: QueryBranchMenuDto,
     @CurrentUser() user: ICurrentUser,
   ) {
@@ -73,8 +74,8 @@ export class BranchMenuController {
   @ApiOperation({ summary: 'Bật/tắt trạng thái Còn hàng / Tạm hết hôm nay (1 chạm)' })
   @ResponseMessage('Cập nhật trạng thái tình trạng món thành công.')
   updateAvailability(
-    @Param('branchId') branchId: string,
-    @Param('menuItemId') menuItemId: string,
+    @Param('branchId', ParseUUIDPipe) branchId: string,
+    @Param('menuItemId', ParseUUIDPipe) menuItemId: string,
     @Body() dto: UpdateBranchMenuAvailabilityDto,
     @CurrentUser() user: ICurrentUser,
   ) {
@@ -89,8 +90,8 @@ export class BranchMenuController {
   @ApiOperation({ summary: 'Bật/tắt phục vụ món này tại chi nhánh' })
   @ResponseMessage('Cập nhật trạng thái phục vụ món tại chi nhánh thành công.')
   updateStatus(
-    @Param('branchId') branchId: string,
-    @Param('menuItemId') menuItemId: string,
+    @Param('branchId', ParseUUIDPipe) branchId: string,
+    @Param('menuItemId', ParseUUIDPipe) menuItemId: string,
     @Body() dto: UpdateBranchMenuStatusDto,
     @CurrentUser() user: ICurrentUser,
   ) {
@@ -105,8 +106,8 @@ export class BranchMenuController {
   @ApiOperation({ summary: 'Cập nhật giá riêng của món tại chi nhánh' })
   @ResponseMessage('Cập nhật giá món chi nhánh thành công.')
   updatePriceOverride(
-    @Param('branchId') branchId: string,
-    @Param('menuItemId') menuItemId: string,
+    @Param('branchId', ParseUUIDPipe) branchId: string,
+    @Param('menuItemId', ParseUUIDPipe) menuItemId: string,
     @Body() dto: UpdateBranchMenuPriceDto,
     @CurrentUser() user: ICurrentUser,
   ) {
