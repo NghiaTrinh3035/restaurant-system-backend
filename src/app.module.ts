@@ -20,6 +20,7 @@ import { PickupOrdersModule } from './modules/pickup-orders/pickup-orders.module
 import { DineInModule } from './modules/dine-in/dine-in.module';
 import { KitchenModule } from './modules/kitchen/kitchen.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
+import { UploadsModule } from './modules/uploads/uploads.module';
 import { NgrokTunnelService } from './core/ngrok/ngrok-tunnel.service';
 
 @Module({
@@ -58,6 +59,7 @@ import { NgrokTunnelService } from './core/ngrok/ngrok-tunnel.service';
     DineInModule,
     KitchenModule,
     NotificationsModule,
+    UploadsModule,
   ],
   controllers: [],
   providers: [

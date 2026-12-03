@@ -45,7 +45,10 @@ export class UsersService {
       const updateData: Prisma.UserUpdateInput = {};
       if (data.fullName !== undefined) updateData.fullName = data.fullName;
       if (data.phone !== undefined) updateData.phone = data.phone;
-      if (data.avatar !== undefined) updateData.avatar = data.avatar;
+      if (data.avatar !== undefined) {
+        const trimmedAvatar = data.avatar ? data.avatar.trim() : '';
+        updateData.avatar = trimmedAvatar.length > 0 ? trimmedAvatar : null;
+      }
       if (data.gender !== undefined) updateData.gender = data.gender;
 
       return await this.prisma.user.update({
