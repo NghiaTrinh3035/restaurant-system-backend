@@ -17,13 +17,15 @@ import { NotificationsService } from 'src/modules/notifications/services/notific
 import { TableLockService } from './table-lock.service';
 import {
   getLocalNow,
-  timeStringToMinutes,
   toDateOnly,
 } from 'src/modules/reservations/helpers/reservation.helper';
 import {
+  buildCurrentReservationMap,
   buildNextReservationMap,
   buildTableTurnoverSummary,
+  isSeatedReservationExpired,
   mapTablesWithRealtimeMeta,
+  resolveSlotDurationMinutes,
   syncTablesStatusInRedis,
 } from '../helpers/table-realtime.helper';
 import {
@@ -40,7 +42,7 @@ import { QueryRestaurantTableDto } from '../dto/query-restaurant-table.dto';
 import { UpdateTableStatusDto } from '../dto/update-table-status.dto';
 import { BulkCleanTablesDto } from '../dto/bulk-clean-tables.dto';
 import { ConfigService } from '@nestjs/config';
-import { Prisma, ReservationStatus, RestaurantTableStatus } from '@prisma/client';
+import { InvoiceStatus, Prisma, ReservationStatus, RestaurantTableStatus } from '@prisma/client';
 import { PaginationMetaDto } from 'src/core/dto/api-response.dto';
 import { assertBranchAccess, resolveScopedBranchId } from 'src/core/common/helpers/branch-access.helper';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
@@ -69,6 +71,8 @@ export class TablesService implements OnModuleInit, OnModuleDestroy {
   ) {}
 
   onModuleInit() {
+    // Quét ngay 1 lần khi khởi động server để đưa các bàn quá giờ dùng bữa (kể cả ngày cũ) vào hàng chờ dọn
+    void this.runScheduledAutoExpire();
     this.autoExpireInterval = setInterval(() => {
       void this.runScheduledAutoExpire();
     }, TablesService.AUTO_EXPIRE_INTERVAL_MS);
@@ -591,7 +595,8 @@ status: dto.status,
     }
 
     const now = getLocalNow();
-    const [tables, dirtyTimes, todayReservations, locks] = await Promise.all([
+    const today = toDateOnly(now.date);
+    const [tables, dirtyTimes, activeReservations, locks] = await Promise.all([
       this.prisma.restaurantTable.findMany({
         where: {
           branchId,
@@ -606,24 +611,49 @@ status: dto.status,
       this.prisma.reservation.findMany({
         where: {
           branchId,
-          reservationDate: toDateOnly(now.date),
-          status: { in: [ReservationStatus.PENDING, ReservationStatus.CONFIRMED] },
-          OR: [{ tableId: { not: null } }, { reservationTables: { some: {} } }],
+          AND: [
+            {
+              OR: [
+                {
+                  reservationDate: today,
+                  status: { in: [ReservationStatus.PENDING, ReservationStatus.CONFIRMED] },
+                },
+                {
+                  status: ReservationStatus.SEATED,
+                },
+              ],
+            },
+            {
+              OR: [{ tableId: { not: null } }, { reservationTables: { some: {} } }],
+            },
+          ],
         },
         select: {
+          id: true,
+          reservationCode: true,
           tableId: true,
           reservationTables: { select: { tableId: true } },
+          reservationDate: true,
           reservationTime: true,
+          slotDurationMinutes: true,
           customerName: true,
           guestCount: true,
+          status: true,
         },
-        orderBy: { reservationTime: 'asc' },
+        orderBy: [{ reservationDate: 'asc' }, { reservationTime: 'asc' }],
       }),
       this.tableLockService.getActiveLocks(branchId, now.date),
     ]);
 
-    const nextReservationMap = buildNextReservationMap(todayReservations, now.minutes, false);
-    const turnover = buildTableTurnoverSummary(tables, locks, dirtyTimes, nextReservationMap);
+    const currentReservationMap = buildCurrentReservationMap(activeReservations, true);
+    const nextReservationMap = buildNextReservationMap(activeReservations, now.minutes, true);
+    const turnover = buildTableTurnoverSummary(
+      tables,
+      locks,
+      dirtyTimes,
+      nextReservationMap,
+      currentReservationMap,
+    );
 
     return {
       branchId,
@@ -648,28 +678,44 @@ status: dto.status,
         ? [branchId]
         : Array.from(new Set<string>(tables.map((t) => t.branchId).filter(Boolean)));
 
-    const [locks, dirtyTimesList, todayReservations] = await Promise.all([
+    const [locks, dirtyTimesList, activeReservations] = await Promise.all([
       this.tableLockService.getActiveLocks(branchId, now.date),
       Promise.all(branchIds.map((bId) => this.redisClient.hgetall(`table:dirty-times:${bId}`))),
       this.prisma.reservation.findMany({
         where: {
-          reservationDate: today,
-          status: { in: [ReservationStatus.PENDING, ReservationStatus.CONFIRMED] },
-          OR: [
-            { tableId: { in: tableIds } },
-            { reservationTables: { some: { tableId: { in: tableIds } } } },
+          AND: [
+            {
+              OR: [
+                {
+                  reservationDate: today,
+                  status: { in: [ReservationStatus.PENDING, ReservationStatus.CONFIRMED] },
+                },
+                {
+                  status: ReservationStatus.SEATED,
+                },
+              ],
+            },
+            {
+              OR: [
+                { tableId: { in: tableIds } },
+                { reservationTables: { some: { tableId: { in: tableIds } } } },
+              ],
+            },
           ],
         },
         select: {
           id: true,
+          reservationCode: true,
           tableId: true,
           reservationTables: { select: { tableId: true } },
+          reservationDate: true,
           reservationTime: true,
+          slotDurationMinutes: true,
           customerName: true,
           guestCount: true,
           status: true,
         },
-        orderBy: { reservationTime: 'asc' },
+        orderBy: [{ reservationDate: 'asc' }, { reservationTime: 'asc' }],
       }),
     ]);
 
@@ -678,18 +724,26 @@ status: dto.status,
       Object.entries(dt).forEach(([tId, timeStr]) => dirtyTimesMap.set(tId, timeStr));
     });
 
+    const currentReservationMap = buildCurrentReservationMap(activeReservations, true);
     const nextReservationMap = buildNextReservationMap(
-      todayReservations,
-      now.minutes - 60,
+      activeReservations,
+      now.minutes,
       true,
     );
 
-    return mapTablesWithRealtimeMeta(tables, locks, dirtyTimesMap, nextReservationMap);
+    return mapTablesWithRealtimeMeta(
+      tables,
+      locks,
+      dirtyTimesMap,
+      nextReservationMap,
+      currentReservationMap,
+    );
   }
 
   /**
-   * Tự động quét và chuyển trạng thái các bàn đang OCCUPIED có khách SEATED đã dùng bữa quá thời lượng slot
-   * sang trạng thái DIRTY (Cần dọn dẹp), đồng thời hoàn thành đơn đặt bàn (COMPLETED).
+   * Tự động quét các đơn SEATED đã hết thời lượng dùng bữa (bao gồm cả đơn quá hạn từ ngày trước đó):
+   * - Chuyển các bàn đang OCCUPIED sang trạng thái DIRTY (Cần dọn dẹp) — KHÔNG tự về AVAILABLE
+   * - Hoàn thành đơn đặt bàn (COMPLETED) và chốt/hủy hóa đơn mở gắn với đơn để tránh kẹt sang lượt khách sau.
    */
   async checkAndAutoExpireSeatedTables(branchId?: string): Promise<void> {
     const now = getLocalNow();
@@ -698,7 +752,7 @@ status: dto.status,
     const seatedReservations = await this.prisma.reservation.findMany({
       where: {
         ...(branchId ? { branchId } : {}),
-        reservationDate: today,
+        reservationDate: { lte: today },
         status: ReservationStatus.SEATED,
         OR: [{ tableId: { not: null } }, { reservationTables: { some: {} } }],
       },
@@ -706,91 +760,156 @@ status: dto.status,
         table: true,
         reservationTables: { include: { table: true } },
       },
-      orderBy: { reservationTime: 'asc' },
+      orderBy: [{ reservationDate: 'asc' }, { reservationTime: 'asc' }],
       take: 200,
     });
 
     for (const res of seatedReservations) {
-      const targetTables = new Map<string, { id: string; tableNumber: string }>();
+      const targetTables = new Map<
+        string,
+        { id: string; tableNumber: string; status: RestaurantTableStatus }
+      >();
       for (const rt of res.reservationTables) {
-        targetTables.set(rt.table.id, { id: rt.table.id, tableNumber: rt.table.tableNumber });
+        targetTables.set(rt.table.id, {
+          id: rt.table.id,
+          tableNumber: rt.table.tableNumber,
+          status: rt.table.status,
+        });
       }
       if (res.table) {
-        targetTables.set(res.table.id, { id: res.table.id, tableNumber: res.table.tableNumber });
+        targetTables.set(res.table.id, {
+          id: res.table.id,
+          tableNumber: res.table.tableNumber,
+          status: res.table.status,
+        });
       }
       const resTables = Array.from(targetTables.values());
       if (resTables.length === 0) continue;
 
-      const duration = res.slotDurationMinutes;
-      if (duration <= 0) continue;
+      const duration = resolveSlotDurationMinutes(res.slotDurationMinutes);
+      if (!isSeatedReservationExpired(res, now)) continue;
 
-      let startMins = timeStringToMinutes(res.reservationTime);
-      if (res.updatedAt) {
-        const updatedLocal = getLocalNow(res.updatedAt);
-        if (updatedLocal.date === now.date) {
-          startMins = Math.max(startMins, updatedLocal.minutes);
-        }
-      }
+      try {
+        const occupiedTables = resTables.filter(
+          (t) => t.status === RestaurantTableStatus.OCCUPIED,
+        );
+        const occupiedTableIds = occupiedTables.map((t) => t.id);
 
-      const expiredAtMins = startMins + duration;
+        const outcome = await this.prisma.$transaction(async (tx) => {
+          const claim = await tx.reservation.updateMany({
+            where: {
+              id: res.id,
+              status: ReservationStatus.SEATED,
+            },
+            data: { status: ReservationStatus.COMPLETED },
+          });
+          if (claim.count === 0) return null;
 
-      if (now.minutes >= expiredAtMins) {
-        try {
-          const tableIds = resTables.map((t) => t.id);
-          const updatedRes = await this.prisma.$transaction(async (tx) => {
-            const claim = await tx.reservation.updateMany({
-              where: {
-                id: res.id,
-                status: ReservationStatus.SEATED,
-              },
-              data: { status: ReservationStatus.COMPLETED },
-            });
-            if (claim.count === 0) return null;
-
+          // Chỉ chuyển các bàn đang có khách (OCCUPIED) sang Cần dọn (DIRTY), không ghi đè bàn đang bảo trì/đã dọn
+          if (occupiedTableIds.length > 0) {
             await tx.restaurantTable.updateMany({
-              where: { id: { in: tableIds } },
+              where: {
+                id: { in: occupiedTableIds },
+                status: RestaurantTableStatus.OCCUPIED,
+              },
               data: {
                 status: RestaurantTableStatus.DIRTY,
-                note: `Bữa ăn kết thúc tự động sau ${duration} phút (${res.reservationCode})`,
+                note: `Hết giờ dùng bữa sau ${duration} phút — cần dọn bàn (${res.reservationCode})`,
               },
             });
-
-            return tx.reservation.findUnique({
-              where: { id: res.id },
-              include: { branch: true, table: true, orders: { include: { menuItem: true } } },
-            });
-          });
-
-          if (!updatedRes) continue;
-
-          const dirtySince = Date.now();
-          for (const tbl of resTables) {
-            await this.redisClient.hset(
-              `table:dirty-times:${res.branchId}`,
-              tbl.id,
-              dirtySince.toString(),
-            );
-            await this.redisClient.hdel(`table:occupied-times:${res.branchId}`, tbl.id);
-
-            this.tablesGateway?.notifyTableStatusChanged(res.branchId, {
-              id: tbl.id,
-              status: RestaurantTableStatus.DIRTY,
-              dirtySince,
-              tableNumber: tbl.tableNumber,
-              note: `Khách vừa dùng bữa xong (${res.reservationCode})`,
-            });
           }
-          this.tablesGateway?.notifyReservationUpdated(res.branchId, updatedRes);
-          this.notificationsService.onReservationAutoCompleted(updatedRes).catch((err) => {
-            this.logger.warn(
-              `[Notification] Gửi thông báo tự động kết thúc bữa ăn thất bại (${res.reservationCode}): ${err instanceof Error ? err.message : String(err)}`,
-            );
+
+          // Đóng các hóa đơn còn mở gắn với đơn đặt bàn này để lượt khách tiếp theo không bị dính hóa đơn cũ
+          const openInvoices = await tx.invoice.findMany({
+            where: {
+              reservationId: res.id,
+              status: { in: [InvoiceStatus.OPEN, InvoiceStatus.PAYMENT_PENDING] },
+            },
+            include: { batches: { select: { id: true } } },
           });
-        } catch (err) {
-          this.logger.warn(
-            `Failed to auto-expire reservation ${res.reservationCode}: ${err instanceof Error ? err.message : String(err)}`,
+
+          const closedInvoices: Array<{
+            id: string;
+            branchId: string;
+            tableId: string;
+            invoiceCode: string;
+            finalAmount: number;
+          }> = [];
+          const closedAt = new Date();
+
+          for (const inv of openInvoices) {
+            const nextInvoiceStatus =
+              inv.batches.length > 0 ? InvoiceStatus.PAID : InvoiceStatus.CANCELLED;
+            const invClaim = await tx.invoice.updateMany({
+              where: {
+                id: inv.id,
+                status: { in: [InvoiceStatus.OPEN, InvoiceStatus.PAYMENT_PENDING] },
+              },
+              data: {
+                status: nextInvoiceStatus,
+                ...(nextInvoiceStatus === InvoiceStatus.PAID && !inv.paymentMethod
+                  ? { paymentMethod: 'CASH' }
+                  : {}),
+                closedAt,
+              },
+            });
+            if (invClaim.count > 0) {
+              closedInvoices.push({
+                id: inv.id,
+                branchId: inv.branchId,
+                tableId: inv.tableId,
+                invoiceCode: inv.invoiceCode,
+                finalAmount: Number(inv.finalAmount),
+              });
+            }
+          }
+
+          const updatedRes = await tx.reservation.findUnique({
+            where: { id: res.id },
+            include: { branch: true, table: true, orders: { include: { menuItem: true } } },
+          });
+
+          return updatedRes ? { updatedRes, closedInvoices } : null;
+        });
+
+        if (!outcome) continue;
+
+        const dirtySince = Date.now();
+        for (const tbl of occupiedTables) {
+          await this.redisClient.hset(
+            `table:dirty-times:${res.branchId}`,
+            tbl.id,
+            dirtySince.toString(),
           );
+          await this.redisClient.hdel(`table:occupied-times:${res.branchId}`, tbl.id);
+
+          this.tablesGateway?.notifyTableStatusChanged(res.branchId, {
+            id: tbl.id,
+            status: RestaurantTableStatus.DIRTY,
+            dirtySince,
+            tableNumber: tbl.tableNumber,
+            note: `Hết giờ dùng bữa — cần dọn bàn (${res.reservationCode})`,
+          });
         }
+
+        for (const closedInv of outcome.closedInvoices) {
+          this.tablesGateway?.notifyTableInvoiceClosed(closedInv.branchId, closedInv.tableId, {
+            invoiceId: closedInv.id,
+            invoiceCode: closedInv.invoiceCode,
+            finalAmount: closedInv.finalAmount,
+          });
+        }
+
+        this.tablesGateway?.notifyReservationUpdated(res.branchId, outcome.updatedRes);
+        this.notificationsService.onReservationAutoCompleted(outcome.updatedRes).catch((err) => {
+          this.logger.warn(
+            `[Notification] Gửi thông báo tự động kết thúc bữa ăn thất bại (${res.reservationCode}): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      } catch (err) {
+        this.logger.warn(
+          `Failed to auto-expire reservation ${res.reservationCode}: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
   }

@@ -1,9 +1,17 @@
 import type Redis from 'ioredis';
-import { RestaurantTableStatus } from '@prisma/client';
+import { ReservationStatus, RestaurantTableStatus } from '@prisma/client';
 import {
+  getLocalNow,
   getReservationTableIds,
+  minutesToTimeString,
   timeStringToMinutes,
+  toDateOnly,
+  toDateString,
 } from 'src/modules/reservations/helpers/reservation.helper';
+
+const DEFAULT_SLOT_DURATION_MINUTES = 90;
+const MINUTES_PER_DAY = 24 * 60;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
 
 export interface ActiveLockMeta {
   tableId: string;
@@ -11,38 +19,138 @@ export interface ActiveLockMeta {
 }
 
 export interface ReservationSlotMeta {
+  id?: string;
+  reservationCode?: string;
   tableId?: string | null;
   reservationTables?: Array<{ tableId: string }>;
+  reservationDate?: Date | string;
   reservationTime: string;
+  slotDurationMinutes?: number | null;
   customerName: string;
   guestCount: number;
   status?: string;
 }
 
-export interface NextReservationSummary {
+export interface TableReservationSummary {
+  id?: string;
+  reservationCode?: string;
+  reservationDate?: string;
   reservationTime: string;
+  estimatedEndTime: string;
+  slotDurationMinutes: number;
   customerName: string;
   guestCount: number;
   status?: string;
+}
+
+export interface SeatedExpirationInput {
+  reservationDate: Date;
+  reservationTime: string;
+  slotDurationMinutes?: number | null;
+  updatedAt?: Date | null;
+}
+
+export type NextReservationSummary = TableReservationSummary;
+
+export function resolveSlotDurationMinutes(slotDurationMinutes?: number | null): number {
+  return typeof slotDurationMinutes === 'number' && slotDurationMinutes > 0
+    ? slotDurationMinutes
+    : DEFAULT_SLOT_DURATION_MINUTES;
+}
+
+export function computeEstimatedEndTime(
+  reservationTime: string,
+  slotDurationMinutes?: number | null,
+): string {
+  const duration = resolveSlotDurationMinutes(slotDurationMinutes);
+  const startMins = timeStringToMinutes(reservationTime);
+  const endMins = (startMins + duration) % MINUTES_PER_DAY;
+  return minutesToTimeString(endMins);
+}
+
+/**
+ * Kiểm tra đơn đặt bàn đang SEATED đã hết thời lượng dùng bữa hay chưa.
+ * Bao phủ cả đơn trong ngày, đơn kéo qua nửa đêm lẫn đơn quá hạn từ những ngày trước đó.
+ */
+export function isSeatedReservationExpired(
+  res: SeatedExpirationInput,
+  now: { date: string; minutes: number } = getLocalNow(),
+): boolean {
+  const duration = resolveSlotDurationMinutes(res.slotDurationMinutes);
+  const resDateStr = toDateString(res.reservationDate);
+  const todayMs = toDateOnly(now.date).getTime();
+  const resDateMs = toDateOnly(resDateStr).getTime();
+  const daysDiff = Math.round((todayMs - resDateMs) / MS_PER_DAY);
+
+  if (daysDiff < 0) return false;
+
+  let startMins = timeStringToMinutes(res.reservationTime);
+  if (res.updatedAt) {
+    const updatedLocal = getLocalNow(res.updatedAt);
+    if (updatedLocal.date === resDateStr) {
+      startMins = Math.max(startMins, updatedLocal.minutes);
+    }
+  }
+
+  const elapsedNowMins = daysDiff * MINUTES_PER_DAY + now.minutes;
+  const expiredAtMins = startMins + duration;
+  return elapsedNowMins >= expiredAtMins;
+}
+
+function toReservationSummary(
+  res: ReservationSlotMeta,
+  includeStatus: boolean,
+): TableReservationSummary {
+  const slotDurationMinutes = resolveSlotDurationMinutes(res.slotDurationMinutes);
+  const reservationDateStr = res.reservationDate
+    ? res.reservationDate instanceof Date
+      ? toDateString(res.reservationDate)
+      : String(res.reservationDate).slice(0, 10)
+    : undefined;
+  return {
+    ...(res.id ? { id: res.id } : {}),
+    ...(res.reservationCode ? { reservationCode: res.reservationCode } : {}),
+    ...(reservationDateStr ? { reservationDate: reservationDateStr } : {}),
+    reservationTime: res.reservationTime,
+    estimatedEndTime: computeEstimatedEndTime(res.reservationTime, slotDurationMinutes),
+    slotDurationMinutes,
+    customerName: res.customerName,
+    guestCount: res.guestCount,
+    ...(includeStatus && res.status ? { status: res.status } : {}),
+  };
+}
+
+export function buildCurrentReservationMap(
+  reservations: ReservationSlotMeta[],
+  includeStatus = true,
+): Map<string, TableReservationSummary> {
+  const currentReservationMap = new Map<string, TableReservationSummary>();
+  for (const res of reservations) {
+    if (res.status !== ReservationStatus.SEATED) continue;
+    for (const tableId of getReservationTableIds(res)) {
+      if (!currentReservationMap.has(tableId)) {
+        currentReservationMap.set(tableId, toReservationSummary(res, includeStatus));
+      }
+    }
+  }
+  return currentReservationMap;
 }
 
 export function buildNextReservationMap(
   reservations: ReservationSlotMeta[],
   minMinutes: number,
   includeStatus: boolean,
-): Map<string, NextReservationSummary> {
-  const nextReservationMap = new Map<string, NextReservationSummary>();
+): Map<string, TableReservationSummary> {
+  const nextReservationMap = new Map<string, TableReservationSummary>();
   for (const res of reservations) {
+    if (res.status === ReservationStatus.SEATED) continue;
+    const duration = resolveSlotDurationMinutes(res.slotDurationMinutes);
     const resMins = timeStringToMinutes(res.reservationTime);
-    if (resMins < minMinutes) continue;
+    // Giữ các đơn đặt bàn trong ngày còn trong khung giờ dự kiến hoặc sắp diễn ra
+    if (resMins + duration <= minMinutes) continue;
     for (const tableId of getReservationTableIds(res)) {
       if (!nextReservationMap.has(tableId)) {
-        nextReservationMap.set(tableId, {
-          reservationTime: res.reservationTime,
-          customerName: res.customerName,
-          guestCount: res.guestCount,
-          ...(includeStatus && res.status ? { status: res.status } : {}),
-        });
+        nextReservationMap.set(tableId, toReservationSummary(res, includeStatus));
       }
     }
   }
@@ -55,7 +163,8 @@ export function buildTableTurnoverSummary<
   tables: T[],
   locks: ActiveLockMeta[],
   dirtyTimes: Record<string, string>,
-  nextReservationMap: Map<string, NextReservationSummary>,
+  nextReservationMap: Map<string, TableReservationSummary>,
+  currentReservationMap: Map<string, TableReservationSummary> = new Map(),
 ) {
   let available = 0;
   let locked = 0;
@@ -70,7 +179,8 @@ export function buildTableTurnoverSummary<
       lockedByMe: boolean;
       expiresIn: number | null;
     };
-    nextReservation: NextReservationSummary | null;
+    currentReservation: TableReservationSummary | null;
+    nextReservation: TableReservationSummary | null;
     isReserved: boolean;
   };
   const floorMap = new Map<number, TurnoverTable[]>();
@@ -92,6 +202,7 @@ export function buildTableTurnoverSummary<
           : Date.now()
         : null;
 
+    const currentRes = currentReservationMap.get(t.id) || null;
     const nextRes = nextReservationMap.get(t.id) || null;
     const list = floorMap.get(t.floor) || [];
     list.push({
@@ -102,6 +213,7 @@ export function buildTableTurnoverSummary<
         lockedByMe: false,
         expiresIn: activeLock?.ttl || null,
       },
+      currentReservation: currentRes,
       nextReservation: nextRes,
       isReserved: !!nextRes,
     });
@@ -126,11 +238,13 @@ export function mapTablesWithRealtimeMeta<
   tables: T[],
   locks: ActiveLockMeta[],
   dirtyTimesMap: Map<string, string>,
-  nextReservationMap: Map<string, NextReservationSummary>,
+  nextReservationMap: Map<string, TableReservationSummary>,
+  currentReservationMap: Map<string, TableReservationSummary> = new Map(),
 ) {
   return tables.map((t) => {
     const activeLock = locks.find((l) => l.tableId === t.id);
-    const nextRes = nextReservationMap.get(t.id);
+    const currentRes = currentReservationMap.get(t.id) || null;
+    const nextRes = nextReservationMap.get(t.id) || null;
     const dirtyTimestampStr = dirtyTimesMap.get(t.id);
     const dirtySince =
       t.status === RestaurantTableStatus.DIRTY
@@ -147,7 +261,8 @@ export function mapTablesWithRealtimeMeta<
         lockedByMe: false,
         expiresIn: activeLock?.ttl || null,
       },
-      nextReservation: nextRes || null,
+      currentReservation: currentRes,
+      nextReservation: nextRes,
       isReserved: !!nextRes,
     };
   });
