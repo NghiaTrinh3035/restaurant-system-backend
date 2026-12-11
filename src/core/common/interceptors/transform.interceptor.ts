@@ -6,7 +6,7 @@ import {
 } from '@nestjs/common';
 import { Observable } from 'rxjs';
 import { map } from 'rxjs/operators';
-import { ApiResponseDto } from '../../dto/api-response.dto';
+import { ApiResponseDto, PaginationMetaDto } from '../../dto/api-response.dto';
 import { Reflector } from '@nestjs/core';
 import { RESPONSE_MESSAGE } from '../decorators/response-message.decorator';
 
@@ -22,30 +22,43 @@ export class TransformInterceptor<T>
 
   intercept(
     context: ExecutionContext,
-    next: CallHandler,
+    next: CallHandler<T>,
   ): Observable<ApiResponseDto<T>> {
     const customMessage = this.reflector.get<string>(RESPONSE_MESSAGE, context.getHandler());
     const responseMessage = customMessage !== undefined ? customMessage : 'Request successful';
 
     return next.handle().pipe(
-      map((data) => {
-        // If data is already ApiResponseDto, return as is
-        if (data && typeof data === 'object' && 'success' in data && 'message' in data) {
-          return data;
+      map((data: unknown): ApiResponseDto<T> => {
+        if (data && typeof data === 'object') {
+          const record = data as Record<string, unknown>;
+          if ('success' in record && 'message' in record) {
+            return data as ApiResponseDto<T>;
+          }
+
+          if ('items' in record && 'meta' in record) {
+            return new ApiResponseDto<T>(
+              true,
+              responseMessage,
+              (record.items !== undefined ? record.items : null) as T | null,
+              record.meta as PaginationMetaDto | null | undefined,
+            );
+          }
+
+          if ('data' in record && 'meta' in record) {
+            return new ApiResponseDto<T>(
+              true,
+              responseMessage,
+              (record.data !== undefined ? record.data : null) as T | null,
+              record.meta as PaginationMetaDto | null | undefined,
+            );
+          }
         }
 
-        // If data has items & meta (Paginated result)
-        if (data && typeof data === 'object' && 'items' in data && 'meta' in data) {
-          return new ApiResponseDto(true, responseMessage, (data as any).items, (data as any).meta);
-        }
-
-        // If data has data & meta
-        if (data && typeof data === 'object' && 'data' in data && 'meta' in data) {
-          return new ApiResponseDto(true, responseMessage, (data as any).data, (data as any).meta);
-        }
-        
-        // Wrap the standard response
-        return new ApiResponseDto(true, responseMessage, data);
+        return new ApiResponseDto<T>(
+          true,
+          responseMessage,
+          (data !== undefined ? data : null) as T | null,
+        );
       }),
     );
   }

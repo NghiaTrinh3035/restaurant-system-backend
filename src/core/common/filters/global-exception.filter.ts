@@ -17,7 +17,7 @@ export class GlobalExceptionFilter implements ExceptionFilter {
 
     let status = HttpStatus.INTERNAL_SERVER_ERROR;
     let message = 'Internal server error';
-    let data = null;
+    let data: unknown = null;
 
     if (exception instanceof ThrottlerException) {
       status = HttpStatus.TOO_MANY_REQUESTS;
@@ -34,9 +34,11 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         typeof exceptionResponse === 'object' &&
         exceptionResponse !== null
       ) {
-        const resObj = exceptionResponse as Record<string, any>;
-        if (resObj.message !== undefined && resObj.message !== null) {
-          message = Array.isArray(resObj.message) ? resObj.message[0] : resObj.message;
+        const resObj = exceptionResponse as Record<string, unknown>;
+        if (Array.isArray(resObj.message) && typeof resObj.message[0] === 'string') {
+          message = resObj.message[0];
+        } else if (typeof resObj.message === 'string') {
+          message = resObj.message;
         }
         if (resObj.error !== undefined) {
           data = resObj.error;

@@ -97,54 +97,35 @@ export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences = {
   soundEnabled: true,
 };
 
+function readBool(source: Record<string, unknown>, key: string, fallback: boolean): boolean {
+  return typeof source[key] === 'boolean' ? source[key] : fallback;
+}
+
 export function mergeNotificationPreferences(raw: unknown): NotificationPreferences {
-  const input =
-    raw && typeof raw === 'object' ? (raw as Record<string, any>) : {};
-  const inApp =
-    input.inApp && typeof input.inApp === 'object' ? input.inApp : {};
-  const email =
-    input.email && typeof input.email === 'object' ? input.email : {};
+  const input: Record<string, unknown> =
+    raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const inApp: Record<string, unknown> =
+    input.inApp && typeof input.inApp === 'object'
+      ? (input.inApp as Record<string, unknown>)
+      : {};
+  const email: Record<string, unknown> =
+    input.email && typeof input.email === 'object'
+      ? (input.email as Record<string, unknown>)
+      : {};
 
   return {
     inApp: {
-      reservation:
-        typeof inApp.reservation === 'boolean'
-          ? inApp.reservation
-          : DEFAULT_NOTIFICATION_PREFERENCES.inApp.reservation,
-      pickup:
-        typeof inApp.pickup === 'boolean'
-          ? inApp.pickup
-          : DEFAULT_NOTIFICATION_PREFERENCES.inApp.pickup,
-      kitchen:
-        typeof inApp.kitchen === 'boolean'
-          ? inApp.kitchen
-          : DEFAULT_NOTIFICATION_PREFERENCES.inApp.kitchen,
-      payment:
-        typeof inApp.payment === 'boolean'
-          ? inApp.payment
-          : DEFAULT_NOTIFICATION_PREFERENCES.inApp.payment,
-      security:
-        typeof inApp.security === 'boolean'
-          ? inApp.security
-          : DEFAULT_NOTIFICATION_PREFERENCES.inApp.security,
-      account:
-        typeof inApp.account === 'boolean'
-          ? inApp.account
-          : DEFAULT_NOTIFICATION_PREFERENCES.inApp.account,
+      reservation: readBool(inApp, 'reservation', DEFAULT_NOTIFICATION_PREFERENCES.inApp.reservation),
+      pickup: readBool(inApp, 'pickup', DEFAULT_NOTIFICATION_PREFERENCES.inApp.pickup),
+      kitchen: readBool(inApp, 'kitchen', DEFAULT_NOTIFICATION_PREFERENCES.inApp.kitchen),
+      payment: readBool(inApp, 'payment', DEFAULT_NOTIFICATION_PREFERENCES.inApp.payment),
+      security: readBool(inApp, 'security', DEFAULT_NOTIFICATION_PREFERENCES.inApp.security),
+      account: readBool(inApp, 'account', DEFAULT_NOTIFICATION_PREFERENCES.inApp.account),
     },
     email: {
-      reservation:
-        typeof email.reservation === 'boolean'
-          ? email.reservation
-          : DEFAULT_NOTIFICATION_PREFERENCES.email.reservation,
-      pickup:
-        typeof email.pickup === 'boolean'
-          ? email.pickup
-          : DEFAULT_NOTIFICATION_PREFERENCES.email.pickup,
+      reservation: readBool(email, 'reservation', DEFAULT_NOTIFICATION_PREFERENCES.email.reservation),
+      pickup: readBool(email, 'pickup', DEFAULT_NOTIFICATION_PREFERENCES.email.pickup),
     },
-    soundEnabled:
-      typeof input.soundEnabled === 'boolean'
-        ? input.soundEnabled
-        : DEFAULT_NOTIFICATION_PREFERENCES.soundEnabled,
+    soundEnabled: readBool(input, 'soundEnabled', DEFAULT_NOTIFICATION_PREFERENCES.soundEnabled),
   };
 }

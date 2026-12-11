@@ -5,18 +5,18 @@ on:
     branches:
       - main
       - dev
+  pull_request:
+    branches:
+      - main
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  build-and-deploy:
+  ci:
+    name: CI (Lint & Build)
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -33,14 +33,23 @@ jobs:
       - name: Generate Prisma Client
         run: npx prisma generate
 
+      - name: Run linter
+        run: npx eslint "src/**/*.ts" --ignore-pattern "**/*.spec.ts"
+
       - name: Build application
         run: npm run build
 
-      # Bật lại sau khi xử lý xong cảnh báo eslint và đồng bộ mock Jest
-      # - name: Run linter
-      #   run: npx eslint "{src,apps,libs,test}/**/*.ts"
-      # - name: Run tests
-      #   run: npm run test
+  deploy:
+    name: Build ARM64 Image & Deploy to OCI A1
+    needs: ci
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       # Giả lập ARM64 để runner x86_64 build image tương thích OCI A1
       - name: Set up QEMU
@@ -78,7 +87,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Deploy to OCI A1 via SSH
-        if: success() && github.ref == 'refs/heads/main'
+        if: github.ref == 'refs/heads/main'
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.OCI_HOST }}

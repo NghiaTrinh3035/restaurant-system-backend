@@ -28,10 +28,10 @@ export class RolesGuard implements CanActivate {
             return true;
         }
 
-        const request = context.switchToHttp().getRequest();
+        const request = context.switchToHttp().getRequest<{ user?: { role?: Role } }>();
         const user = request.user;
 
-        if (!user) {
+        if (!user || !user.role) {
             throw new ForbiddenException(
                 'User information not found',
             );
