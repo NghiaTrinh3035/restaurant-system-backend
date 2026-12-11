@@ -37,19 +37,33 @@ export interface IStoredLock extends ITableLockInfo {
   ttl: number;
 }
 
+interface ReservationCandidate {
+  tableId: string | null;
+  reservationTables: Array<{ tableId: string }>;
+  reservationTime: string;
+  slotDurationMinutes: number;
+}
+
 const LOCK_PREFIX = 'table:lock';
 const OWNER_PREFIX = 'table:lock-owners';
+const BRANCH_DATE_INDEX_PREFIX = 'table:lock-index';
+const INDEX_MIN_TTL_SECONDS = 86_400;
 
-// Thực thi kiểm tra giới hạn MAX_RESERVATION_TABLES, nhả khóa khung giờ cũ và ghi/gia hạn khóa mới nguyên tử trong Redis.
+// Kiểm tra trùng khung giờ (overlap), giới hạn MAX_RESERVATION_TABLES, nhả khóa khung giờ cũ và cập nhật index nguyên tử trong Redis.
 const LOCK_TABLE_LUA = `
 local targetKey = KEYS[1]
 local ownerSet = KEYS[2]
+local indexSet = KEYS[3]
 local userId = ARGV[1]
 local payloadJson = ARGV[2]
 local ttlSeconds = tonumber(ARGV[3])
 local maxTables = tonumber(ARGV[4])
 local slotPrefix = ARGV[5]
 local slotSuffix = ARGV[6]
+local tableDatePrefix = ARGV[7]
+local startMins = tonumber(ARGV[8])
+local durationMins = tonumber(ARGV[9])
+local indexTtlSeconds = tonumber(ARGV[10])
 
 local function parseOwner(raw)
   local ok, decoded = pcall(cjson.decode, raw)
@@ -68,6 +82,19 @@ local function isSameSlotKey(key)
   return string.sub(key, 1, prefixLen) == slotPrefix and string.sub(key, -suffixLen) == slotSuffix
 end
 
+local function extractBranchAndDate(key)
+  return string.match(key, '^table:lock:([^:]+):[^:]+:([^:]+):.+$')
+end
+
+local function parseTimeMins(timeStr)
+  local hh, mm = string.match(timeStr or '', '^(%d+):(%d+)$')
+  if not hh or not mm then
+    return nil
+  end
+  return tonumber(hh) * 60 + tonumber(mm)
+end
+
+-- 1. Kiểm tra lock trùng slot hoặc trùng khoảng thời gian trên cùng bàn
 local existingTarget = redis.call('GET', targetKey)
 if existingTarget then
   local existingOwner = parseOwner(existingTarget)
@@ -76,6 +103,27 @@ if existingTarget then
   end
 end
 
+local indexMembers = redis.call('SMEMBERS', indexSet)
+local tablePrefixLen = #tableDatePrefix
+for _, idxKey in ipairs(indexMembers) do
+  if idxKey ~= targetKey and string.sub(idxKey, 1, tablePrefixLen) == tableDatePrefix then
+    local otherTime = string.sub(idxKey, tablePrefixLen + 1)
+    local otherStart = parseTimeMins(otherTime)
+    if otherStart and startMins < (otherStart + durationMins) and otherStart < (startMins + durationMins) then
+      local otherRaw = redis.call('GET', idxKey)
+      if not otherRaw then
+        redis.call('SREM', indexSet, idxKey)
+      else
+        local otherOwner = parseOwner(otherRaw)
+        if otherOwner ~= userId then
+          return cjson.encode({ status = 'LOCKED_BY_OTHER', released = {} })
+        end
+      end
+    end
+  end
+end
+
+-- 2. Kiểm tra danh sách bàn đang giữ của user, nhả bàn thuộc slot khác
 local members = redis.call('SMEMBERS', ownerSet)
 local sameSlotKeys = {}
 local released = {}
@@ -85,6 +133,10 @@ for _, memberKey in ipairs(members) do
   local raw = redis.call('GET', memberKey)
   if not raw then
     redis.call('SREM', ownerSet, memberKey)
+    local oldBranch, oldDate = extractBranchAndDate(memberKey)
+    if oldBranch and oldDate then
+      redis.call('SREM', '${BRANCH_DATE_INDEX_PREFIX}:' .. oldBranch .. ':' .. oldDate, memberKey)
+    end
   else
     local ownerId = parseOwner(raw)
     if ownerId ~= userId then
@@ -97,6 +149,10 @@ for _, memberKey in ipairs(members) do
     else
       redis.call('DEL', memberKey)
       redis.call('SREM', ownerSet, memberKey)
+      local oldBranch, oldDate = extractBranchAndDate(memberKey)
+      if oldBranch and oldDate then
+        redis.call('SREM', '${BRANCH_DATE_INDEX_PREFIX}:' .. oldBranch .. ':' .. oldDate, memberKey)
+      end
       table.insert(released, raw)
     end
   end
@@ -106,9 +162,12 @@ if not hasTargetInSameSlot and #sameSlotKeys >= maxTables then
   return cjson.encode({ status = 'MAX_TABLES_REACHED', released = released })
 end
 
+-- 3. Ghi khóa mới và cập nhật cả ownerSet lẫn branch-date index
 redis.call('SET', targetKey, payloadJson, 'EX', ttlSeconds)
 redis.call('SADD', ownerSet, targetKey)
 redis.call('EXPIRE', ownerSet, ttlSeconds)
+redis.call('SADD', indexSet, targetKey)
+redis.call('EXPIRE', indexSet, indexTtlSeconds)
 
 for _, sameKey in ipairs(sameSlotKeys) do
   if sameKey ~= targetKey then
@@ -131,36 +190,43 @@ export class TableLockService {
    * Bàn bị coi là đã đặt nếu có đơn trùng khung giờ, hoặc đang có khách ngồi khi khung giờ đặt sát hiện tại.
    */
   async searchAvailableTables(dto: SearchAvailableTablesDto, currentUserId?: string) {
-    const branch = await this.prisma.restaurantBranch.findUnique({
-      where: { id: dto.branchId },
-      select: { id: true, status: true, slotDurationMinutes: true },
-    });
+    const [branch, tables, candidateReservations, locks] = await Promise.all([
+      this.prisma.restaurantBranch.findUnique({
+        where: { id: dto.branchId },
+        select: { id: true, status: true, slotDurationMinutes: true },
+      }),
+      this.prisma.restaurantTable.findMany({
+        where: {
+          branchId: dto.branchId,
+          isActive: true,
+          status: { not: RestaurantTableStatus.MAINTENANCE },
+        },
+        include: {
+          tableType: true,
+          branch: { select: { id: true, name: true } },
+        },
+        orderBy: [{ floor: 'asc' }, { tableType: { capacity: 'asc' } }, { tableNumber: 'asc' }],
+      }),
+      this.fetchReservationCandidates(dto.branchId, dto.date),
+      this.getLocksOnDate(dto.branchId, dto.date),
+    ]);
 
     if (!branch || branch.status !== RestaurantBranchStatus.ACTIVE) {
       throw new NotFoundException('Chi nhánh không tồn tại hoặc đã ngừng hoạt động.');
     }
 
-    const duration = dto.durationMinutes && dto.durationMinutes > 0 ? dto.durationMinutes : (branch.slotDurationMinutes || 90);
+    const duration =
+      dto.durationMinutes && dto.durationMinutes > 0
+        ? dto.durationMinutes
+        : branch.slotDurationMinutes || 90;
     const startMins = timeStringToMinutes(dto.time);
-
-    const tables = await this.prisma.restaurantTable.findMany({
-      where: {
-        branchId: dto.branchId,
-        isActive: true,
-        status: { not: RestaurantTableStatus.MAINTENANCE },
-      },
-      include: {
-        tableType: true,
-        branch: { select: { id: true, name: true } },
-      },
-      orderBy: [{ floor: 'asc' }, { tableType: { capacity: 'asc' } }, { tableNumber: 'asc' }],
-    });
-
-    const candidateTables = tables.filter((t) => !dto.floor || t.floor === dto.floor);
-
-    const reservedIds = await this.getReservedTableIds(dto.branchId, dto.date, startMins, duration);
+    const reservedIds = this.filterOverlappingReservationTableIds(
+      candidateReservations,
+      startMins,
+      duration,
+    );
     const occupiedBlocks = this.isNearNow(dto.date, startMins, duration);
-    const locks = await this.getLocksOnDate(dto.branchId, dto.date);
+    const candidateTables = tables.filter((t) => !dto.floor || t.floor === dto.floor);
 
     const results: Array<
       (typeof tables)[number] & {
@@ -204,10 +270,19 @@ export class TableLockService {
     user: { id: string; email: string },
     ttlSeconds = 600,
   ): Promise<{ success: boolean; reason?: string; lockInfo?: ITableLockInfo; releasedLocks?: ITableLockInfo[] }> {
-    const table = await this.prisma.restaurantTable.findFirst({
-      where: { id: slot.tableId, branchId: slot.branchId, isActive: true },
-      include: { tableType: true, branch: { select: { slotDurationMinutes: true, status: true } } },
-    });
+    const startMins = timeStringToMinutes(slot.time);
+    const now = getLocalNow();
+    if (slot.date < now.date || (slot.date === now.date && startMins <= now.minutes)) {
+      return { success: false, reason: 'Khung giờ đã qua, vui lòng chọn lại thời gian.' };
+    }
+
+    const [table, candidateReservations] = await Promise.all([
+      this.prisma.restaurantTable.findFirst({
+        where: { id: slot.tableId, branchId: slot.branchId, isActive: true },
+        include: { tableType: true, branch: { select: { slotDurationMinutes: true, status: true } } },
+      }),
+      this.fetchReservationCandidates(slot.branchId, slot.date, slot.tableId),
+    ]);
 
     if (!table || table.branch.status !== RestaurantBranchStatus.ACTIVE) {
       return { success: false, reason: 'Bàn không tồn tại tại chi nhánh này.' };
@@ -220,13 +295,11 @@ export class TableLockService {
     }
 
     const duration = table.branch.slotDurationMinutes || 90;
-    const startMins = timeStringToMinutes(slot.time);
-    const now = getLocalNow();
-    if (slot.date < now.date || (slot.date === now.date && startMins <= now.minutes)) {
-      return { success: false, reason: 'Khung giờ đã qua, vui lòng chọn lại thời gian.' };
-    }
-
-    const reservedIds = await this.getReservedTableIds(slot.branchId, slot.date, startMins, duration, slot.tableId);
+    const reservedIds = this.filterOverlappingReservationTableIds(
+      candidateReservations,
+      startMins,
+      duration,
+    );
     if (reservedIds.has(slot.tableId)) {
       return { success: false, reason: 'Bàn đã có khách đặt trong khung giờ này.' };
     }
@@ -234,14 +307,13 @@ export class TableLockService {
       return { success: false, reason: 'Bàn đang có khách sử dụng, vui lòng chọn bàn khác.' };
     }
 
-    if (await this.hasBlockingLock(slot, user.id, duration)) {
-      return { success: false, reason: 'Bàn này đang được giữ bởi khách hàng khác.' };
-    }
-
     const key = this.lockKey(slot);
     const ownerSet = this.ownerKey(user.id);
+    const indexSet = this.branchDateIndexKey(slot.branchId, slot.date);
     const slotPrefix = `${LOCK_PREFIX}:${slot.branchId}:`;
     const slotSuffix = `:${slot.date}:${slot.time}`;
+    const tableDatePrefix = `${LOCK_PREFIX}:${slot.branchId}:${slot.tableId}:${slot.date}:`;
+    const indexTtlSeconds = Math.max(ttlSeconds, INDEX_MIN_TTL_SECONDS);
     const nowIso = new Date().toISOString();
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
 
@@ -259,15 +331,20 @@ export class TableLockService {
 
     const rawLuaResult = await this.redisClient.eval(
       LOCK_TABLE_LUA,
-      2,
+      3,
       key,
       ownerSet,
+      indexSet,
       user.id,
       JSON.stringify(lockPayload),
       String(ttlSeconds),
       String(MAX_RESERVATION_TABLES),
       slotPrefix,
       slotSuffix,
+      tableDatePrefix,
+      String(startMins),
+      String(duration),
+      String(indexTtlSeconds),
     );
 
     let luaOutcome: { status: string; released?: string[] } = { status: 'ERR' };
@@ -278,7 +355,8 @@ export class TableLockService {
     }
 
     const releasedLocks: ITableLockInfo[] = [];
-    for (const rawLock of luaOutcome.released || []) {
+    const rawReleasedList = Array.isArray(luaOutcome.released) ? luaOutcome.released : [];
+    for (const rawLock of rawReleasedList) {
       const parsed = this.parseLock(rawLock);
       if (parsed) {
         releasedLocks.push(parsed);
@@ -301,12 +379,6 @@ export class TableLockService {
       };
     }
 
-    // Chống race: người khác vừa giữ cùng bàn ở khung giờ chồng lấn
-    if (await this.hasBlockingLock(slot, user.id, duration)) {
-      await this.deleteLock(key, user.id);
-      return { success: false, reason: 'Bàn này vừa được khách hàng khác giữ.', releasedLocks };
-    }
-
     return { success: true, lockInfo: lockPayload, releasedLocks };
   }
 
@@ -320,6 +392,7 @@ export class TableLockService {
     const key = this.lockKey(slot);
     const existing = this.parseLock(await this.redisClient.get(key));
     if (!existing) {
+      await this.redisClient.srem(this.branchDateIndexKey(slot.branchId, slot.date), key);
       return { success: true };
     }
 
@@ -329,7 +402,9 @@ export class TableLockService {
       return { success: false, reason: 'Bạn không có quyền mở khóa bàn của người khác.' };
     }
 
-    await this.deleteLock(key, existing.lockedBy);
+    await this.deleteLocks([
+      { key, ownerId: existing.lockedBy, branchId: slot.branchId, date: slot.date },
+    ]);
     return { success: true };
   }
 
@@ -344,7 +419,9 @@ export class TableLockService {
     const key = this.lockKey(slot);
     const existing = this.parseLock(await this.redisClient.get(key));
     if (existing?.lockedBy === userId) {
-      await this.deleteLock(key, userId);
+      await this.deleteLocks([
+        { key, ownerId: userId, branchId: slot.branchId, date: slot.date },
+      ]);
     }
   }
 
@@ -356,14 +433,25 @@ export class TableLockService {
     time: string,
     userId: string | null,
   ): Promise<void> {
-    for (const tableId of tableIds) {
-      const key = this.lockKey({ branchId, tableId, date, time });
-      const existing = this.parseLock(await this.redisClient.get(key));
-      if (!existing) continue;
+    if (tableIds.length === 0) return;
+    const keys = tableIds.map((tableId) => this.lockKey({ branchId, tableId, date, time }));
+    const rawValues = await this.redisClient.mget(keys);
+    const toDelete: Array<{ key: string; ownerId: string; branchId: string; date: string }> = [];
+
+    rawValues.forEach((raw, idx) => {
+      const existing = this.parseLock(raw);
+      if (!existing) return;
       if (!userId || existing.lockedBy === userId) {
-        await this.deleteLock(key, existing.lockedBy);
+        toDelete.push({
+          key: keys[idx],
+          ownerId: existing.lockedBy,
+          branchId,
+          date,
+        });
       }
-    }
+    });
+
+    await this.deleteLocks(toDelete);
   }
 
   /** Gia hạn khóa (ví dụ 15 phút khi khách đang ở cổng thanh toán) */
@@ -375,18 +463,32 @@ export class TableLockService {
     userId: string,
     ttlSeconds: number,
   ): Promise<void> {
+    if (tableIds.length === 0) return;
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString();
     const ownerSet = this.ownerKey(userId);
-    for (const tableId of tableIds) {
-      const key = this.lockKey({ branchId, tableId, date, time });
-      const existing = this.parseLock(await this.redisClient.get(key));
+    const indexSet = this.branchDateIndexKey(branchId, date);
+    const keys = tableIds.map((tableId) => this.lockKey({ branchId, tableId, date, time }));
+    const rawValues = await this.redisClient.mget(keys);
+
+    const pipeline = this.redisClient.pipeline();
+    let updatedCount = 0;
+
+    rawValues.forEach((raw, idx) => {
+      const existing = this.parseLock(raw);
       if (existing && existing.lockedBy === userId) {
         const updated: ITableLockInfo = { ...existing, expiresAt };
-        await this.redisClient.set(key, JSON.stringify(updated), 'EX', ttlSeconds);
-        await this.redisClient.sadd(ownerSet, key);
+        pipeline.set(keys[idx], JSON.stringify(updated), 'EX', ttlSeconds);
+        pipeline.sadd(ownerSet, keys[idx]);
+        pipeline.sadd(indexSet, keys[idx]);
+        updatedCount += 1;
       }
+    });
+
+    if (updatedCount > 0) {
+      pipeline.expire(ownerSet, ttlSeconds);
+      pipeline.expire(indexSet, Math.max(ttlSeconds, INDEX_MIN_TTL_SECONDS));
+      await pipeline.exec();
     }
-    await this.redisClient.expire(ownerSet, ttlSeconds);
   }
 
   /** Giải phóng khóa theo danh sách bàn (khi thanh toán hủy/lỗi/hết hạn) */
@@ -396,14 +498,25 @@ export class TableLockService {
     date: string,
     time: string,
   ): Promise<ITableLockInfo[]> {
+    if (tableIds.length === 0) return [];
+    const keys = tableIds.map((tableId) => this.lockKey({ branchId, tableId, date, time }));
+    const rawValues = await this.redisClient.mget(keys);
     const released: ITableLockInfo[] = [];
-    for (const tableId of tableIds) {
-      const key = this.lockKey({ branchId, tableId, date, time });
-      const existing = this.parseLock(await this.redisClient.get(key));
-      if (!existing) continue;
-      await this.deleteLock(key, existing.lockedBy);
+    const toDelete: Array<{ key: string; ownerId: string; branchId: string; date: string }> = [];
+
+    rawValues.forEach((raw, idx) => {
+      const existing = this.parseLock(raw);
+      if (!existing) return;
       released.push(existing);
-    }
+      toDelete.push({
+        key: keys[idx],
+        ownerId: existing.lockedBy,
+        branchId,
+        date,
+      });
+    });
+
+    await this.deleteLocks(toDelete);
     return released;
   }
 
@@ -415,6 +528,10 @@ export class TableLockService {
     return `${OWNER_PREFIX}:${userId}`;
   }
 
+  private branchDateIndexKey(branchId: string, date: string): string {
+    return `${BRANCH_DATE_INDEX_PREFIX}:${branchId}:${date}`;
+  }
+
   private parseLock(raw: string | null): ITableLockInfo | null {
     if (!raw) return null;
     try {
@@ -424,35 +541,48 @@ export class TableLockService {
     }
   }
 
-  private async deleteLock(key: string, ownerId: string): Promise<void> {
-    await this.redisClient.del(key);
-    await this.redisClient.srem(this.ownerKey(ownerId), key);
-  }
-
-  private async hasBlockingLock(slot: ITableSlot, userId: string, duration: number): Promise<boolean> {
-    const startMins = timeStringToMinutes(slot.time);
-    const locks = await this.getLocksOnDate(slot.branchId, slot.date, slot.tableId);
-    return locks.some(
-      (l) =>
-        l.lockedBy !== userId &&
-        isTimeRangeOverlap(startMins, duration, timeStringToMinutes(l.time), duration),
-    );
+  private async deleteLocks(
+    targets: Array<{ key: string; ownerId: string; branchId: string; date: string }>,
+  ): Promise<void> {
+    if (targets.length === 0) return;
+    const pipeline = this.redisClient.pipeline();
+    for (const target of targets) {
+      pipeline.del(target.key);
+      pipeline.srem(this.ownerKey(target.ownerId), target.key);
+      pipeline.srem(this.branchDateIndexKey(target.branchId, target.date), target.key);
+    }
+    await pipeline.exec();
   }
 
   /**
-   * Lấy danh sách các khóa giữ bàn còn hiệu lực trong Redis theo chi nhánh / ngày / bàn
+   * Lấy danh sách các khóa giữ bàn còn hiệu lực trong Redis theo chi nhánh / ngày / bàn.
+   * Ưu tiên đọc qua Redis index Set theo `branchId:date` thay vì `SCAN` toàn bộ keyspace.
    */
   async getActiveLocks(branchId?: string, date?: string, tableId = '*'): Promise<IStoredLock[]> {
-    const branchPattern = branchId && branchId !== 'ALL' ? branchId : '*';
-    const datePattern = date || '*';
-    const pattern = `${LOCK_PREFIX}:${branchPattern}:${tableId}:${datePattern}:*`;
-    const keys: string[] = [];
-    let cursor = '0';
-    do {
-      const [next, batch] = await this.redisClient.scan(cursor, 'MATCH', pattern, 'COUNT', 200);
-      cursor = next;
-      keys.push(...batch);
-    } while (cursor !== '0');
+    const canUseIndex = Boolean(branchId && branchId !== 'ALL' && date);
+    let keys: string[] = [];
+    let indexKey: string | null = null;
+
+    if (canUseIndex && branchId && date) {
+      indexKey = this.branchDateIndexKey(branchId, date);
+      const members = await this.redisClient.smembers(indexKey);
+      if (tableId !== '*') {
+        const prefix = `${LOCK_PREFIX}:${branchId}:${tableId}:${date}:`;
+        keys = members.filter((k) => k.startsWith(prefix));
+      } else {
+        keys = members;
+      }
+    } else {
+      const branchPattern = branchId && branchId !== 'ALL' ? branchId : '*';
+      const datePattern = date || '*';
+      const pattern = `${LOCK_PREFIX}:${branchPattern}:${tableId}:${datePattern}:*`;
+      let cursor = '0';
+      do {
+        const [next, batch] = await this.redisClient.scan(cursor, 'MATCH', pattern, 'COUNT', 200);
+        cursor = next;
+        keys.push(...batch);
+      } while (cursor !== '0');
+    }
 
     if (keys.length === 0) return [];
 
@@ -464,6 +594,7 @@ export class TableLockService {
     ]);
 
     const locks: IStoredLock[] = [];
+    const staleKeys: string[] = [];
     values.forEach((raw, i) => {
       const parsed = this.parseLock(raw);
       const ttlEntry = ttlResults?.[i];
@@ -471,8 +602,17 @@ export class TableLockService {
         ttlEntry && !ttlEntry[0] && typeof ttlEntry[1] === 'number'
           ? ttlEntry[1]
           : -1;
-      if (parsed && ttl > 0) locks.push({ ...parsed, ttl });
+      if (parsed && ttl > 0) {
+        locks.push({ ...parsed, ttl });
+      } else {
+        staleKeys.push(keys[i]);
+      }
     });
+
+    if (indexKey && staleKeys.length > 0) {
+      await this.redisClient.srem(indexKey, ...staleKeys);
+    }
+
     return locks;
   }
 
@@ -480,14 +620,12 @@ export class TableLockService {
     return this.getActiveLocks(branchId, date, tableId);
   }
 
-  private async getReservedTableIds(
+  private async fetchReservationCandidates(
     branchId: string,
     date: string,
-    startMins: number,
-    duration: number,
     tableId?: string,
-  ): Promise<Set<string>> {
-    const reservations = await this.prisma.reservation.findMany({
+  ): Promise<ReservationCandidate[]> {
+    return this.prisma.reservation.findMany({
       where: {
         branchId,
         reservationDate: toDateOnly(date),
@@ -513,7 +651,13 @@ export class TableLockService {
         slotDurationMinutes: true,
       },
     });
+  }
 
+  private filterOverlappingReservationTableIds(
+    reservations: ReservationCandidate[],
+    startMins: number,
+    duration: number,
+  ): Set<string> {
     const ids = new Set<string>();
     for (const r of reservations) {
       if (isTimeRangeOverlap(startMins, duration, timeStringToMinutes(r.reservationTime), r.slotDurationMinutes)) {

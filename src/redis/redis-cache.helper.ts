@@ -8,6 +8,7 @@ export const CACHE_PREFIX = {
   MENU_ITEMS: 'cache:menu-items:',
   PUBLIC_BRANCH_MENU: 'cache:public-branch-menu:',
   REVIEWS: 'cache:reviews:',
+  STATISTICS: 'cache:statistics:',
 } as const;
 
 export const CACHE_TTL = {
@@ -17,6 +18,7 @@ export const CACHE_TTL = {
   BRANCH_HOURS_SECONDS: 300,
   LOCATIONS_SECONDS: 1800,
   REVIEWS_SECONDS: 120,
+  STATISTICS_SECONDS: 60,
 } as const;
 
 export function buildStableCacheKey(

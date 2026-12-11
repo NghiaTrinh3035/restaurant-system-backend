@@ -1,5 +1,6 @@
 import { Body, Controller, HttpCode, HttpStatus, Post, Get, Req, UseGuards, Res } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import { Role } from '@prisma/client';
 import { Throttle } from '@nestjs/throttler';
 import { AuthService } from '../services/auth.service';
 import { AuthCookieService } from '../services/auth-cookie.service';
@@ -13,6 +14,13 @@ import { Public } from 'src/core/common/decorators/public.decorator';
 import { ResponseMessage } from 'src/core/common/decorators/response-message.decorator';
 import { GoogleAuthGuard } from 'src/core/common/guards/google-auth.guard';
 import { ConfigService } from '@nestjs/config';
+
+const GOOGLE_ROLE_LANDING_PATHS: Record<Role, string> = {
+  [Role.ADMIN]: '/admin',
+  [Role.STAFF]: '/staff',
+  [Role.KITCHEN]: '/kitchen',
+  [Role.USER]: '/',
+};
 
 @Controller('auth')
 export class AuthController {
@@ -146,7 +154,12 @@ export class AuthController {
     const result = await this.authService.googleLogin(req);
     this.authCookieService.setAuthCookies(res, result.accessToken, result.refreshToken);
 
-    const frontendUrl = this.configService.getOrThrow<string>('APP_PUBLIC_URL');
-    return res.redirect(frontendUrl);
+    const frontendUrl = this.configService.getOrThrow<string>('APP_PUBLIC_URL').replace(/\/+$/, '');
+    const userRole = result.user.role;
+    const landingPath =
+      typeof userRole === 'string' && Object.prototype.hasOwnProperty.call(GOOGLE_ROLE_LANDING_PATHS, userRole)
+        ? GOOGLE_ROLE_LANDING_PATHS[userRole as Role]
+        : '/';
+    return res.redirect(`${frontendUrl}${landingPath}`);
   }
 }
