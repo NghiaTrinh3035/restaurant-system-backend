@@ -7,7 +7,7 @@ export const SLOT_STEP_MINUTES = 30;
 /** Phải đặt trước giờ đến tối thiểu bao nhiêu phút */
 export const MIN_LEAD_TIME_MINUTES = 30;
 /** Chỉ nhận đặt bàn trước tối đa bao nhiêu ngày */
-export const MAX_ADVANCE_DAYS = 30;
+export const MAX_ADVANCE_DAYS = 14;
 /** Các trạng thái đơn còn chiếm bàn */
 export const ACTIVE_RESERVATION_STATUSES: ReservationStatus[] = [
   ReservationStatus.PENDING,

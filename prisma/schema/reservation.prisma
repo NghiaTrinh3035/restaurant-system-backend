@@ -27,6 +27,7 @@ model Reservation {
   orders              ReservationOrder[]
   invoices            Invoice[]
   payments            PaymentTransaction[]
+  review              Review?
 
   @@index([branchId, reservationDate])
   @@index([userId])
