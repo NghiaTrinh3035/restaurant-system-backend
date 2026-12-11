@@ -23,6 +23,7 @@ model User {
   invoices      Invoice[]
   payments      PaymentTransaction[]
   notifications Notification[]
+  reviews       Review[]
 
   @@index([branchId, isActive])
   @@index([role, isActive])

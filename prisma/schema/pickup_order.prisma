@@ -21,6 +21,7 @@ model PickupOrder {
   user            User?                @relation(fields: [userId], references: [id], onDelete: SetNull)
   items           PickupOrderItem[]
   payments        PaymentTransaction[]
+  review          Review?
 
   @@index([branchId, pickupDate])
   @@index([userId])
