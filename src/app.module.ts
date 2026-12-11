@@ -21,6 +21,7 @@ import { DineInModule } from './modules/dine-in/dine-in.module';
 import { KitchenModule } from './modules/kitchen/kitchen.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
 import { UploadsModule } from './modules/uploads/uploads.module';
+import { StatisticsModule } from './modules/statistics/statistics.module';
 import { NgrokTunnelService } from './core/ngrok/ngrok-tunnel.service';
 
 @Module({
@@ -60,6 +61,7 @@ import { NgrokTunnelService } from './core/ngrok/ngrok-tunnel.service';
     KitchenModule,
     NotificationsModule,
     UploadsModule,
+    StatisticsModule,
   ],
   controllers: [],
   providers: [
