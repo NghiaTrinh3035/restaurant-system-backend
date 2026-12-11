@@ -1,0 +1,193 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Patch,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
+import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { TableLockService } from '../services/table-lock.service';
+import { SearchAvailableTablesDto } from '../dto/search-available-tables.dto';
+import { Public } from 'src/core/common/decorators/public.decorator';
+import { TablesService } from '../services/tables.service';
+import { CreateTableTypeDto } from '../dto/table-type.dto';
+import { CreateRestaurantTableDto } from '../dto/restaurant-table.dto';
+import { UpdateTableTypeDto } from '../dto/update-table-type.dto';
+import { UpdateRestaurantTableDto } from '../dto/update-restaurant-table.dto';
+import { BulkCreateRestaurantTableDto } from '../dto/bulk-create-restaurant-table.dto';
+import { QueryTableTypeDto } from '../dto/query-table-type.dto';
+import { QueryRestaurantTableDto } from '../dto/query-restaurant-table.dto';
+import { UpdateTableStatusDto } from '../dto/update-table-status.dto';
+import { BulkCleanTablesDto } from '../dto/bulk-clean-tables.dto';
+import { JwtAuthGuard } from 'src/core/common/guards/jwt-auth.guard';
+import { RolesGuard } from 'src/core/common/guards/roles.guard';
+import { Roles } from 'src/core/common/decorators/roles.decorator';
+import { Role } from '@prisma/client';
+import { ResponseMessage } from 'src/core/common/decorators/response-message.decorator';
+import { CurrentUser } from 'src/core/common/decorators/current-user.decorator';
+import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
+
+@ApiTags('Tables')
+@Controller('tables')
+export class TablesController {
+  constructor(
+    private readonly tablesService: TablesService,
+    private readonly tableLockService: TableLockService,
+  ) {}
+
+  @Post('types')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ResponseMessage('Tạo loại bàn thành công')
+  createTableType(@Body() dto: CreateTableTypeDto) {
+    return this.tablesService.createTableType(dto);
+  }
+
+  @Get('types')
+  @ResponseMessage('Lấy danh sách loại bàn thành công')
+  getTableTypes(@Query() query: QueryTableTypeDto) {
+    return this.tablesService.getTableTypes(query);
+  }
+
+  @Get('types/:id')
+  @ResponseMessage('Lấy chi tiết loại bàn thành công')
+  getTableTypeById(@Param('id', ParseUUIDPipe) id: string) {
+    return this.tablesService.getTableTypeById(id);
+  }
+
+  @Patch('types/:id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ResponseMessage('Cập nhật loại bàn thành công')
+  updateTableType(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateTableTypeDto) {
+    return this.tablesService.updateTableType(id, dto);
+  }
+
+  @Delete('types/:id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ResponseMessage('Xóa loại bàn thành công')
+  deleteTableType(@Param('id', ParseUUIDPipe) id: string) {
+    return this.tablesService.deleteTableType(id);
+  }
+
+  @Post()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ResponseMessage('Tạo bàn thành công')
+  createRestaurantTable(@Body() dto: CreateRestaurantTableDto) {
+    return this.tablesService.createRestaurantTable(dto);
+  }
+
+  @Post('bulk')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ResponseMessage('Tạo hàng loạt bàn thành công')
+  bulkCreateRestaurantTables(@Body() dto: BulkCreateRestaurantTableDto) {
+    return this.tablesService.bulkCreateRestaurantTables(dto);
+  }
+
+  @Get()
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.STAFF, Role.ADMIN)
+  @ResponseMessage('Lấy danh sách bàn thành công')
+  getRestaurantTables(
+    @Query() query: QueryRestaurantTableDto,
+    @CurrentUser() user: ICurrentUser,
+  ) {
+    return this.tablesService.getRestaurantTables(query, user);
+  }
+
+  @Get('search-available')
+  @Public()
+  @ApiOperation({ summary: 'Tìm kiếm bàn trống theo chi nhánh và số lượng khách (kèm tình trạng giữ chỗ)' })
+  @ResponseMessage('Tìm kiếm bàn trống thành công')
+  searchAvailableTables(
+    @Query() dto: SearchAvailableTablesDto,
+    @CurrentUser('id') currentUserId?: string,
+  ) {
+    return this.tableLockService.searchAvailableTables(dto, currentUserId);
+  }
+
+  @Get('branch/:branchId/turnover')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.STAFF, Role.ADMIN)
+  @ResponseMessage('Lấy dữ liệu xoay vòng và dọn dẹp bàn thành công')
+  getTableTurnoverStats(
+    @Param('branchId', ParseUUIDPipe) branchId: string,
+    @CurrentUser() user: ICurrentUser,
+  ) {
+    return this.tablesService.getTableTurnoverStats(branchId, user);
+  }
+
+  @Patch('branch/:branchId/bulk-clean')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.STAFF, Role.ADMIN)
+  @ApiOperation({ summary: 'Dọn dẹp nhanh hàng loạt bàn đang dơ của chi nhánh' })
+  @ResponseMessage('Dọn dẹp bàn thành công')
+  bulkCleanTables(
+    @Param('branchId', ParseUUIDPipe) branchId: string,
+    @Body() dto: BulkCleanTablesDto,
+    @CurrentUser() user: ICurrentUser,
+  ) {
+    return this.tablesService.bulkCleanTables(branchId, dto, user);
+  }
+
+  @Get('branch/:branchId')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.STAFF, Role.ADMIN)
+  @ResponseMessage('Lấy danh sách bàn theo chi nhánh thành công')
+  getRestaurantTablesByBranch(
+    @Param('branchId', ParseUUIDPipe) branchId: string,
+    @CurrentUser() user: ICurrentUser,
+  ) {
+    return this.tablesService.getRestaurantTablesByBranch(branchId, user);
+  }
+
+  @Get(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.STAFF, Role.ADMIN)
+  @ResponseMessage('Lấy chi tiết bàn thành công')
+  getRestaurantTableById(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: ICurrentUser,
+  ) {
+    return this.tablesService.getRestaurantTableById(id, user);
+  }
+
+  @Patch(':id/status')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.STAFF, Role.ADMIN)
+  @ResponseMessage('Cập nhật trạng thái dọn dẹp / phục vụ của bàn thành công')
+  updateTableStatus(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateTableStatusDto,
+    @CurrentUser() user: ICurrentUser,
+  ) {
+    return this.tablesService.updateTableStatus(id, dto, user);
+  }
+
+  @Patch(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ResponseMessage('Cập nhật bàn thành công')
+  updateRestaurantTable(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: UpdateRestaurantTableDto,
+  ) {
+    return this.tablesService.updateRestaurantTable(id, dto);
+  }
+
+  @Delete(':id')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.ADMIN)
+  @ResponseMessage('Xóa bàn thành công')
+  deleteRestaurantTable(@Param('id', ParseUUIDPipe) id: string) {
+    return this.tablesService.deleteRestaurantTable(id);
+  }
+}
