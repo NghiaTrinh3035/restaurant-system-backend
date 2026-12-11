@@ -4,10 +4,10 @@ on:
   push:
     branches:
       - main
-      - dev
   pull_request:
     branches:
       - main
+      - dev
 
 env:
   REGISTRY: ghcr.io
@@ -42,7 +42,7 @@ jobs:
   deploy:
     name: Build ARM64 Image & Deploy to OCI A1
     needs: ci
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -87,7 +87,6 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Deploy to OCI A1 via SSH
-        if: github.ref == 'refs/heads/main'
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.OCI_HOST }}
