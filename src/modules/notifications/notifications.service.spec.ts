@@ -130,6 +130,7 @@ describe('Notifications, Reminders, Auth Daily Login & QR Suite', () => {
     const mockPrisma = {
       notification: {
         create: jest.fn(),
+        createManyAndReturn: jest.fn(),
         findFirst: jest.fn(),
         update: jest.fn(),
         updateMany: jest.fn(),
@@ -177,8 +178,15 @@ describe('Notifications, Reminders, Auth Daily Login & QR Suite', () => {
           { id: 'staff-1', notificationPreferences: null },
           { id: 'staff-2', notificationPreferences: null },
         ]);
-      mockPrisma.notification.create.mockImplementation(({ data }: any) =>
-        Promise.resolve({ id: `n-${data.userId}`, ...data, readAt: null, createdAt: new Date() }),
+      mockPrisma.notification.createManyAndReturn.mockImplementation(({ data }: any) =>
+        Promise.resolve(
+          data.map((item: any) => ({
+            id: `n-${item.userId}`,
+            ...item,
+            readAt: null,
+            createdAt: new Date(),
+          })),
+        ),
       );
 
       const created = await service.onReservationCreated({
@@ -241,8 +249,15 @@ describe('Notifications, Reminders, Auth Daily Login & QR Suite', () => {
       mockPrisma.user.findMany.mockResolvedValue([
         { id: 'user-1', notificationPreferences: null },
       ]);
-      mockPrisma.notification.create.mockImplementation(({ data }: any) =>
-        Promise.resolve({ id: 'n-login', ...data, readAt: null, createdAt: new Date() }),
+      mockPrisma.notification.createManyAndReturn.mockImplementation(({ data }: any) =>
+        Promise.resolve(
+          data.map((item: any) => ({
+            id: 'n-login',
+            ...item,
+            readAt: null,
+            createdAt: new Date(),
+          })),
+        ),
       );
 
       await service.onUserLogin({
@@ -256,13 +271,15 @@ describe('Notifications, Reminders, Auth Daily Login & QR Suite', () => {
         userAgent: 'Mozilla/5.0 Chrome/120',
       });
 
-      expect(mockPrisma.notification.create).toHaveBeenCalledTimes(1);
-      expect(mockPrisma.notification.create).toHaveBeenCalledWith(
+      expect(mockPrisma.notification.createManyAndReturn).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.notification.createManyAndReturn).toHaveBeenCalledWith(
         expect.objectContaining({
-          data: expect.objectContaining({
-            type: NotificationType.AUTH_DAILY_LOGIN,
-            category: 'SECURITY',
-          }),
+          data: [
+            expect.objectContaining({
+              type: NotificationType.AUTH_DAILY_LOGIN,
+              category: 'SECURITY',
+            }),
+          ],
         }),
       );
     });
