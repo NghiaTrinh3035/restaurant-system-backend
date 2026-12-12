@@ -14,8 +14,8 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  ci:
-    name: CI (Lint & Build)
+  lint:
+    name: 1. Lint & Code Quality
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -33,15 +33,99 @@ jobs:
       - name: Generate Prisma Client
         run: npx prisma generate
 
-      - name: Run linter
+      - name: Run ESLint
         run: npx eslint "src/**/*.ts" --ignore-pattern "**/*.spec.ts"
+
+  build:
+    name: CI (Lint & Build)
+    needs: [lint, test, security]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client
+        run: npx prisma generate
 
       - name: Build application
         run: npm run build
 
+  test:
+    name: 3. Automated Test & Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client
+        run: npx prisma generate
+
+      - name: Run Jest unit & API integration tests with coverage
+        run: npx jest --coverage --coverageReporters=text-summary --coverageReporters=lcov
+
+      - name: Upload coverage report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage-report
+          path: coverage/
+
+  security:
+    name: 4. Security & Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history for secret scan
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Gitleaks secret scan
+        run: |
+          curl -sSL https://github.com/gitleaks/gitleaks/releases/download/v8.21.2/gitleaks_8.21.2_linux_x64.tar.gz | tar -xz -C /tmp gitleaks
+          /tmp/gitleaks detect --source . --verbose --redact
+
+      - name: Audit production dependencies
+        run: |
+          npm audit --omit=dev --json > npm-audit-backend.json || true
+          npm audit --omit=dev --audit-level=critical
+
+      - name: Upload dependency audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-npm-audit
+          path: npm-audit-backend.json
+
   deploy:
-    name: Build ARM64 Image & Deploy to OCI A1
-    needs: ci
+    name: 5-6. Build ARM64 Image & Deploy to OCI A1
+    needs: [build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
