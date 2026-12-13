@@ -47,11 +47,10 @@ describe('UsersService (Profile, Staff Management & Security)', () => {
     });
     const updated = await service.updateProfile('u1', { fullName: 'Thành Đạt', avatar: '   ' });
     expect(updated.avatar).toBeNull();
-    expect(mockPrisma.user.update).toHaveBeenCalledWith(
-      expect.objectContaining({
-        data: expect.objectContaining({ fullName: 'Thành Đạt', avatar: null }),
-      }),
-    );
+    const updateCalls = mockPrisma.user.update.mock.calls as Array<
+      [{ data?: { fullName?: string; avatar?: string | null } }]
+    >;
+    expect(updateCalls[0]?.[0]?.data).toMatchObject({ fullName: 'Thành Đạt', avatar: null });
   });
 
   it('paginates staff list filtered by branchId and isActive', async () => {

@@ -49,7 +49,7 @@ describe('PaymentsService (IPN Signature & Callback Idempotency Security)', () =
       transactionCode: 'MM20261212001',
     });
 
-    const res = await service.handleMomoIpn({ orderId: 'MM20261212001' } as never);
+    const res = await service.handleMomoIpn({ orderId: 'MM20261212001' });
     expect(res).toEqual({ accepted: false, reason: 'INVALID_SIGNATURE' });
     expect(mockPrisma.paymentTransaction.findUnique).not.toHaveBeenCalled();
   });

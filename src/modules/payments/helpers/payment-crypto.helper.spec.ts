@@ -47,7 +47,7 @@ describe('PaymentCryptoHelper (Security, HMAC & Distributed Redis Lock)', () => 
     jest.spyOn(global, 'setTimeout').mockImplementation(((cb: () => void) => {
       cb();
       return 0 as unknown as NodeJS.Timeout;
-    }) as typeof setTimeout);
+    }));
 
     const mockRedis = {
       set: jest.fn().mockResolvedValue(null),

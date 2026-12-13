@@ -11,6 +11,11 @@ import {
   signReservationQrCode,
   verifyReservationQrSignature,
 } from 'src/modules/reservations/helpers/reservation-qr.helper';
+import {
+  getLocalNow,
+  minutesToTimeString,
+  toDateOnly,
+} from 'src/modules/reservations/helpers/reservation.helper';
 import { NotificationsService } from './services/notifications.service';
 import {
   DEFAULT_PICKUP_OVERDUE_MINUTES,
@@ -156,13 +161,24 @@ describe('Notifications, Reminders, Auth Daily Login & QR Suite', () => {
 
     let service: NotificationsService;
 
+    type CreateNotificationInput = { userId: string } & Record<string, unknown>;
+    const mockCreateManyNotifications = ({ data }: { data: CreateNotificationInput[] }) =>
+      Promise.resolve(
+        data.map((item) => ({
+          id: `n-${item.userId}`,
+          ...item,
+          readAt: null,
+          createdAt: new Date(),
+        })),
+      );
+
     beforeEach(() => {
       jest.clearAllMocks();
       mockPrisma.user.findMany.mockResolvedValue([]);
       service = new NotificationsService(
-        mockPrisma as any,
-        mockGateway as any,
-        mockRedis as any,
+        mockPrisma as never,
+        mockGateway as never,
+        mockRedis as never,
       );
     });
 
@@ -178,16 +194,7 @@ describe('Notifications, Reminders, Auth Daily Login & QR Suite', () => {
           { id: 'staff-1', notificationPreferences: null },
           { id: 'staff-2', notificationPreferences: null },
         ]);
-      mockPrisma.notification.createManyAndReturn.mockImplementation(({ data }: any) =>
-        Promise.resolve(
-          data.map((item: any) => ({
-            id: `n-${item.userId}`,
-            ...item,
-            readAt: null,
-            createdAt: new Date(),
-          })),
-        ),
-      );
+      mockPrisma.notification.createManyAndReturn.mockImplementation(mockCreateManyNotifications);
 
       const created = await service.onReservationCreated({
         id: 'res-1',
@@ -249,16 +256,7 @@ describe('Notifications, Reminders, Auth Daily Login & QR Suite', () => {
       mockPrisma.user.findMany.mockResolvedValue([
         { id: 'user-1', notificationPreferences: null },
       ]);
-      mockPrisma.notification.createManyAndReturn.mockImplementation(({ data }: any) =>
-        Promise.resolve(
-          data.map((item: any) => ({
-            id: 'n-login',
-            ...item,
-            readAt: null,
-            createdAt: new Date(),
-          })),
-        ),
-      );
+      mockPrisma.notification.createManyAndReturn.mockImplementation(mockCreateManyNotifications);
 
       await service.onUserLogin({
         user: { id: 'user-1', fullName: 'Nguyễn A', role: Role.USER },
@@ -286,14 +284,16 @@ describe('Notifications, Reminders, Auth Daily Login & QR Suite', () => {
   });
 
   describe('ReservationReminderService & PickupReminderService atomic claims', () => {
+    const getLocalScheduleAtOffset = (offsetMinutes: number) => {
+      const local = getLocalNow(new Date(Date.now() + offsetMinutes * 60 * 1000));
+      return {
+        date: toDateOnly(local.date),
+        time: minutesToTimeString(local.minutes),
+      };
+    };
+
     it('does not send duplicate reservation reminder email when updateMany claims 0 rows', async () => {
-      const now = new Date();
-      const inOneHour = new Date(now.getTime() + 60 * 60 * 1000);
-      const hh = String(inOneHour.getHours()).padStart(2, '0');
-      const mm = String(inOneHour.getMinutes()).padStart(2, '0');
-      const yyyy = inOneHour.getFullYear();
-      const mo = String(inOneHour.getMonth() + 1).padStart(2, '0');
-      const dd = String(inOneHour.getDate()).padStart(2, '0');
+      const target = getLocalScheduleAtOffset(60);
 
       const mockPrisma = {
         reservation: {
@@ -307,8 +307,8 @@ describe('Notifications, Reminders, Auth Daily Login & QR Suite', () => {
               customerPhone: '0909999999',
               customerEmail: 'b@example.com',
               guestCount: 2,
-              reservationDate: new Date(`${yyyy}-${mo}-${dd}T00:00:00.000Z`),
-              reservationTime: `${hh}:${mm}`,
+              reservationDate: target.date,
+              reservationTime: target.time,
               status: ReservationStatus.CONFIRMED,
             },
           ]),
@@ -323,10 +323,10 @@ describe('Notifications, Reminders, Auth Daily Login & QR Suite', () => {
       const mockConfig = { get: jest.fn().mockReturnValue(120) } as unknown as ConfigService;
 
       const reminderService = new ReservationReminderService(
-        mockPrisma as any,
+        mockPrisma as never,
         mockConfig,
-        mockMail as any,
-        mockNotif as any,
+        mockMail as never,
+        mockNotif as never,
       );
 
       const count = await reminderService.handleUpcomingReservationReminders();
@@ -335,13 +335,7 @@ describe('Notifications, Reminders, Auth Daily Login & QR Suite', () => {
     });
 
     it('sends pickup reminder 30 mins before pickupTime when claimed', async () => {
-      const now = new Date();
-      const inTwentyMins = new Date(now.getTime() + 20 * 60 * 1000);
-      const hh = String(inTwentyMins.getHours()).padStart(2, '0');
-      const mm = String(inTwentyMins.getMinutes()).padStart(2, '0');
-      const yyyy = inTwentyMins.getFullYear();
-      const mo = String(inTwentyMins.getMonth() + 1).padStart(2, '0');
-      const dd = String(inTwentyMins.getDate()).padStart(2, '0');
+      const target = getLocalScheduleAtOffset(20);
 
       const mockPrisma = {
         pickupOrder: {
@@ -356,8 +350,8 @@ describe('Notifications, Reminders, Auth Daily Login & QR Suite', () => {
                 customerName: 'Lê C',
                 customerPhone: '0908888888',
                 customerEmail: 'c@example.com',
-                pickupDate: new Date(`${yyyy}-${mo}-${dd}T00:00:00.000Z`),
-                pickupTime: `${hh}:${mm}`,
+                pickupDate: target.date,
+                pickupTime: target.time,
                 totalAmount: 250000,
                 status: PickupOrderStatus.CONFIRMED,
                 items: [{ quantity: 2 }],
@@ -378,11 +372,11 @@ describe('Notifications, Reminders, Auth Daily Login & QR Suite', () => {
       const mockRedis = { set: jest.fn() };
 
       const pickupReminder = new PickupReminderService(
-        mockPrisma as any,
+        mockPrisma as never,
         mockConfig,
-        mockMail as any,
-        mockNotif as any,
-        mockRedis as any,
+        mockMail as never,
+        mockNotif as never,
+        mockRedis as never,
       );
 
       const res = await pickupReminder.handlePickupRemindersAndOverdues();

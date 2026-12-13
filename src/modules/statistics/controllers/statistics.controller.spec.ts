@@ -86,32 +86,38 @@ describe('StatisticsController HTTP Integration (Supertest + Guards + Validation
     jest.clearAllMocks();
   });
 
+  const httpServer = () => app.getHttpServer() as Parameters<typeof request>[0];
+
   it('returns 401 when unauthenticated', async () => {
-    await request(app.getHttpServer()).get('/api/statistics/revenue').expect(401);
+    await request(httpServer()).get('/api/statistics/revenue').expect(401);
   });
 
   it('returns 403 when non-admin role requests revenue statistics', async () => {
-    await request(app.getHttpServer())
+    await request(httpServer())
       .get('/api/statistics/revenue')
       .set('x-test-role', Role.USER)
       .expect(403);
   });
 
   it('returns 400 when query violates DTO validation rules', async () => {
-    await request(app.getHttpServer())
+    await request(httpServer())
       .get('/api/statistics/revenue?fromDate=invalid-date')
       .set('x-test-role', Role.ADMIN)
       .expect(400);
   });
 
   it('returns 200 and standardized API envelope for ADMIN', async () => {
-    const res = await request(app.getHttpServer())
+    const res = await request(httpServer())
       .get('/api/statistics/revenue?fromDate=2026-12-01&toDate=2026-12-12&groupBy=day')
       .set('x-test-role', Role.ADMIN)
       .expect(200);
 
-    expect(res.body.success).toBe(true);
-    expect(res.body.data.summary.totalRevenue).toBe(1000000);
+    const body = res.body as {
+      success: boolean;
+      data: { summary: { totalRevenue: number } };
+    };
+    expect(body.success).toBe(true);
+    expect(body.data.summary.totalRevenue).toBe(1000000);
     expect(mockStatisticsService.getRevenueStatistics).toHaveBeenCalledWith(
       expect.objectContaining({
         fromDate: '2026-12-01',

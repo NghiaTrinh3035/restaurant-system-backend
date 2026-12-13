@@ -158,7 +158,7 @@ describe('AuthService (Register OTP, Login, Refresh Token & Security)', () => {
 
     expect(result.accessToken).toBe('access.jwt.token');
     expect(result.user.email).toBe('a@foodhub.vn');
-    expect((result.user as unknown as Record<string, unknown>).passwordHash).toBeUndefined();
+    expect((result.user).passwordHash).toBeUndefined();
   });
 
   it('blocks locked user or wrong password during login and issues tokens on valid credentials', async () => {

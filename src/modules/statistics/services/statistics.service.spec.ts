@@ -1,5 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
-import { InvoiceStatus, PaymentPurpose, PickupOrderStatus } from '@prisma/client';
+import { PickupOrderStatus } from '@prisma/client';
 import { StatisticsService } from './statistics.service';
 
 describe('StatisticsService (Admin Revenue Statistics)', () => {

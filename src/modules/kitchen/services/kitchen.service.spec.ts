@@ -44,7 +44,7 @@ describe('KitchenService (KDS Queue, Item Lifecycle & Branch Scope)', () => {
 
     const res = await service.getKitchenQueue(
       { branchId: 'branch-other' },
-      { id: 'k1', email: 'k@test.com', role: Role.KITCHEN, branchId: 'branch-1' } as never,
+      { id: 'k1', email: 'k@test.com', role: Role.KITCHEN, branchId: 'branch-1' },
     );
 
     expect(res.branchId).toBe('branch-1');
