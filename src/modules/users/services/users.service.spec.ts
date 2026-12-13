@@ -12,7 +12,11 @@ describe('UsersService (Profile, Staff Management & Security)', () => {
     },
   };
   const mockNotifications = {};
-  const mockAuthJwt = { revokeAllUserRefreshTokens: jest.fn() };
+  const mockAuthJwt = {
+    revokeAllUserRefreshTokens: jest.fn(),
+    revokeUserAccessTokensFromNow: jest.fn(),
+    invalidateAuthUserCache: jest.fn(),
+  };
 
   let service: UsersService;
 
@@ -47,6 +51,7 @@ describe('UsersService (Profile, Staff Management & Security)', () => {
     });
     const updated = await service.updateProfile('u1', { fullName: 'Thành Đạt', avatar: '   ' });
     expect(updated.avatar).toBeNull();
+    expect(mockAuthJwt.invalidateAuthUserCache).toHaveBeenCalledWith('u1');
     const updateCalls = mockPrisma.user.update.mock.calls as Array<
       [{ data?: { fullName?: string; avatar?: string | null } }]
     >;

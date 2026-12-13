@@ -39,22 +39,21 @@ export class WsJwtGuard implements CanActivate {
 
     try {
       const payload = this.authJwtService.verifyAccessToken(token);
-      if (await this.authJwtService.isAccessTokenRevoked(payload)) {
-        throw new WsException('Phiên đăng nhập đã hết hiệu lực.');
-      }
-      const user = await this.prisma.user.findUnique({
-        where: { id: payload.sub },
-        select: {
-          id: true,
-          email: true,
-          role: true,
-          branchId: true,
-          isActive: true,
-        },
-      });
+      const user = await this.authJwtService.resolveActiveUser(payload, (id) =>
+        this.prisma.user.findUnique({
+          where: { id },
+          select: {
+            id: true,
+            email: true,
+            role: true,
+            branchId: true,
+            isActive: true,
+          },
+        }),
+      );
 
-      if (!user || !user.isActive) {
-        throw new WsException('Tài khoản không hợp lệ hoặc đã bị khóa.');
+      if (!user) {
+        throw new WsException('Phiên đăng nhập hết hiệu lực hoặc tài khoản đã bị khóa.');
       }
 
       (client.data as WsSocketData).user = user;

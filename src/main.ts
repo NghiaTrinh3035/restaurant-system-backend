@@ -7,6 +7,7 @@ process.env.TZ = 'Asia/Ho_Chi_Minh';
 import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import compression from 'compression';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 
@@ -24,6 +25,7 @@ async function bootstrap() {
     }),
   );
 
+  app.use(compression({ threshold: 1024 }));
   // Enable cookie parser
   app.use(cookieParser());
 
@@ -65,6 +67,9 @@ async function bootstrap() {
 
   const port = configService.getOrThrow<number>('PORT');
   app.enableShutdownHooks();
-  await app.listen(port);
+  const httpServer = await app.listen(port);
+  // Giữ keep-alive lâu hơn timeout mặc định (~90s) của cloudflared để tránh đóng socket giữa chừng
+  httpServer.keepAliveTimeout = 95_000;
+  httpServer.headersTimeout = 96_000;
 }
 void bootstrap();

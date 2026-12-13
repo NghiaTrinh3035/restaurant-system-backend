@@ -76,22 +76,20 @@ export class TablesGateway
     if (token) {
       try {
         const payload = this.authJwtService.verifyAccessToken(token);
-        if (await this.authJwtService.isAccessTokenRevoked(payload)) {
-          socketData.user = null;
-          return;
-        }
-        const user = await this.prisma.user.findUnique({
-          where: { id: payload.sub },
-          select: {
-            id: true,
-            email: true,
-            role: true,
-            branchId: true,
-            isActive: true,
-          },
-        });
+        const user = await this.authJwtService.resolveActiveUser(payload, (id) =>
+          this.prisma.user.findUnique({
+            where: { id },
+            select: {
+              id: true,
+              email: true,
+              role: true,
+              branchId: true,
+              isActive: true,
+            },
+          }),
+        );
 
-        if (user && user.isActive) {
+        if (user) {
           await client.join(`user:${user.id}`);
           if (user.role === Role.ADMIN) {
             await client.join('admin:all');

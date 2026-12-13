@@ -20,6 +20,7 @@ import { JwtAuthGuard } from 'src/core/common/guards/jwt-auth.guard';
 import { RolesGuard } from 'src/core/common/guards/roles.guard';
 import { CreateRestaurantBranchDto } from '../dto/create-restaurant-branch.dto';
 import { Public } from 'src/core/common/decorators/public.decorator';
+import { PublicEdgeCache } from 'src/core/common/decorators/public-edge-cache.decorator';
 import { Roles } from 'src/core/common/decorators/roles.decorator';
 import { UpdateRestaurantBranchDto } from '../dto/update-restaurant-branch.dto';
 import { QueryRestaurantBranchDto } from '../dto/query-restaurant-branch.dto';
@@ -35,6 +36,7 @@ export class RestaurantBranchController {
 
   @Get('/locations/provinces')
   @Public()
+  @PublicEdgeCache(3600)
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Lấy danh sách Tỉnh/Thành phố thành công.')
   async getProvinces() {
@@ -43,6 +45,7 @@ export class RestaurantBranchController {
 
   @Get('/locations/provinces/:code/wards')
   @Public()
+  @PublicEdgeCache(3600)
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Lấy danh sách Phường/Xã thành công.')
   async getWardsByProvince(@Param('code') code: string) {
@@ -51,6 +54,7 @@ export class RestaurantBranchController {
 
   @Get()
   @Public()
+  @PublicEdgeCache(60)
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Lấy danh sách chi nhánh nhà hàng thành công.')
   async getRestaurantBranches(@Query() query: QueryRestaurantBranchDto) {
@@ -59,6 +63,7 @@ export class RestaurantBranchController {
 
   @Get('/:id')
   @Public()
+  @PublicEdgeCache(60)
   @HttpCode(HttpStatus.OK)
   @ResponseMessage('Lấy thông tin chi nhánh nhà hàng thành công.')
   async getRestaurantBranch(@Param('id', ParseUUIDPipe) id: string) {

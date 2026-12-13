@@ -65,7 +65,7 @@ export class UsersService {
       }
       if (data.gender !== undefined) updateData.gender = data.gender;
 
-      return await this.prisma.user.update({
+      const updated = await this.prisma.user.update({
         where: {
           id: userId
         },
@@ -84,6 +84,8 @@ export class UsersService {
           passwordHash: true
         }
       });
+      await this.authJwtService.invalidateAuthUserCache(userId);
+      return updated;
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -301,6 +303,8 @@ export class UsersService {
 
     if (data.isActive === false) {
       await this.authJwtService.revokeUserAccessTokensFromNow(id);
+    } else {
+      await this.authJwtService.invalidateAuthUserCache(id);
     }
 
     if (
@@ -359,6 +363,8 @@ export class UsersService {
 
     if (!newStatus) {
       await this.authJwtService.revokeUserAccessTokensFromNow(id);
+    } else {
+      await this.authJwtService.invalidateAuthUserCache(id);
     }
 
     this.notificationsService
