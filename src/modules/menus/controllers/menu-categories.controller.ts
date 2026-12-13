@@ -20,6 +20,7 @@ import { UpdateMenuCategoryDto } from '../dto/update-menu-category.dto';
 import { QueryMenuCategoriesDto } from '../dto/query-menu-categories.dto';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { Public } from '../../../core/common/decorators/public.decorator';
+import { PublicEdgeCache } from '../../../core/common/decorators/public-edge-cache.decorator';
 import { Roles } from '../../../core/common/decorators/roles.decorator';
 import { RolesGuard } from '../../../core/common/guards/roles.guard';
 import { ResponseMessage } from '../../../core/common/decorators/response-message.decorator';
@@ -33,6 +34,7 @@ export class MenuCategoriesController {
   // PUBLIC
   @Get()
   @Public()
+  @PublicEdgeCache(60)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Lấy danh sách danh mục món ăn (hỗ trợ phân trang)' })
   @ResponseMessage('Lấy danh sách danh mục món ăn thành công.')
@@ -43,6 +45,7 @@ export class MenuCategoriesController {
   // PUBLIC
   @Get(':id')
   @Public()
+  @PublicEdgeCache(60)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Lấy chi tiết một danh mục món ăn' })
   @ResponseMessage('Lấy chi tiết danh mục món ăn thành công.')

@@ -20,6 +20,7 @@ import { UpdateMenuItemDto } from '../dto/update-menu-item.dto';
 import { QueryMenuItemsDto } from '../dto/query-menu-items.dto';
 import { ApiTags, ApiOperation, ApiBearerAuth } from '@nestjs/swagger';
 import { Public } from '../../../core/common/decorators/public.decorator';
+import { PublicEdgeCache } from '../../../core/common/decorators/public-edge-cache.decorator';
 import { Roles } from '../../../core/common/decorators/roles.decorator';
 import { RolesGuard } from '../../../core/common/guards/roles.guard';
 import { ResponseMessage } from '../../../core/common/decorators/response-message.decorator';
@@ -33,6 +34,7 @@ export class MenuItemsController {
   // PUBLIC
   @Get()
   @Public()
+  @PublicEdgeCache(60)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Lấy danh sách món ăn (có hỗ trợ filter và search)' })
   @ResponseMessage('Lấy danh sách món ăn thành công.')
@@ -43,6 +45,7 @@ export class MenuItemsController {
   // PUBLIC
   @Get(':id')
   @Public()
+  @PublicEdgeCache(60)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Lấy chi tiết một món ăn' })
   @ResponseMessage('Lấy chi tiết món ăn thành công.')

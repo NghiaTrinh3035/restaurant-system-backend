@@ -61,6 +61,10 @@ export class EnvironmentVariables {
   @IsNotEmpty({ message: 'REDIS_PASS không được để trống' })
   REDIS_PASS: string;
 
+  @IsString()
+  @IsOptional()
+  REDIS_TLS?: string;
+
   @IsString({ message: 'JWT_ACCESS_SECRET bắt buộc và không được để trống' })
   @IsNotEmpty({ message: 'JWT_ACCESS_SECRET không được để trống' })
   JWT_ACCESS_SECRET: string;

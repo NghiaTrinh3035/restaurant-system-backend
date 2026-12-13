@@ -2,6 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
+import { Role } from '@prisma/client';
 import type Redis from 'ioredis';
 import ms, { StringValue } from 'ms';
 import { REDIS_CLIENT } from 'src/redis/redis.module';
@@ -9,6 +10,16 @@ import { IJwtPayload } from '../../common/interfaces/auth.interface';
 
 const BLACKLIST_PREFIX = 'jwt:blacklist:';
 const REVOKED_BEFORE_PREFIX = 'jwt:revoked_before:';
+const AUTH_USER_CACHE_PREFIX = 'auth:user:';
+const AUTH_USER_CACHE_TTL_SEC = 60;
+
+export interface ICachedAuthUser {
+  id: string;
+  email: string;
+  role: Role;
+  branchId: string | null;
+  isActive: boolean;
+}
 
 @Injectable()
 export class AuthJwtService {
@@ -78,35 +89,83 @@ export class AuthJwtService {
     const parsedMs = ms(accessExpires as StringValue);
     const ttlSec = Math.max(60, Math.ceil((typeof parsedMs === 'number' ? parsedMs : 900_000) / 1000));
 
-    await this.redisClient.set(
-      `${REVOKED_BEFORE_PREFIX}${userId}`,
-      Date.now().toString(),
-      'EX',
-      ttlSec,
-    );
+    await Promise.all([
+      this.redisClient.set(
+        `${REVOKED_BEFORE_PREFIX}${userId}`,
+        Date.now().toString(),
+        'EX',
+        ttlSec,
+      ),
+      this.invalidateAuthUserCache(userId),
+    ]);
+  }
+
+  async invalidateAuthUserCache(userId?: string | null): Promise<void> {
+    if (!userId) return;
+    try {
+      await this.redisClient.del(`${AUTH_USER_CACHE_PREFIX}${userId}`);
+    } catch {
+      // Bỏ qua lỗi xóa cache để không chặn luồng nghiệp vụ chính
+    }
+  }
+
+  async resolveActiveUser(
+    payload: IJwtPayload,
+    findUserById: (id: string) => Promise<ICachedAuthUser | null>,
+  ): Promise<ICachedAuthUser | null> {
+    if (!payload.sub || (await this.isAccessTokenRevoked(payload))) {
+      return null;
+    }
+
+    const cacheKey = `${AUTH_USER_CACHE_PREFIX}${payload.sub}`;
+    try {
+      const cachedRaw = await this.redisClient.get(cacheKey);
+      if (cachedRaw) {
+        const cachedUser = JSON.parse(cachedRaw) as ICachedAuthUser;
+        return cachedUser.isActive ? cachedUser : null;
+      }
+    } catch {
+      // Nếu lỗi Redis hoặc JSON hỏng thì đọc trực tiếp từ PostgreSQL bên dưới
+    }
+
+    const user = await findUserById(payload.sub);
+    if (!user || !user.isActive) {
+      return null;
+    }
+
+    try {
+      await this.redisClient.set(cacheKey, JSON.stringify(user), 'EX', AUTH_USER_CACHE_TTL_SEC);
+    } catch {
+      // Cache ghi thất bại không ảnh hưởng kết quả xác thực
+    }
+
+    return user;
   }
 
   async isAccessTokenRevoked(payload: IJwtPayload): Promise<boolean> {
-    if (payload.jti) {
-      const blacklisted = await this.redisClient.exists(`${BLACKLIST_PREFIX}${payload.jti}`);
-      if (blacklisted === 1) return true;
+    const [blacklisted, revokedBeforeRaw] = await Promise.all([
+      payload.jti
+        ? this.redisClient.exists(`${BLACKLIST_PREFIX}${payload.jti}`)
+        : Promise.resolve(0),
+      payload.sub
+        ? this.redisClient.get(`${REVOKED_BEFORE_PREFIX}${payload.sub}`)
+        : Promise.resolve(null),
+    ]);
+
+    if (blacklisted === 1) {
+      return true;
     }
 
-    if (payload.sub) {
-      const revokedBeforeRaw = await this.redisClient.get(
-        `${REVOKED_BEFORE_PREFIX}${payload.sub}`,
-      );
-      if (revokedBeforeRaw) {
-        const revokedBeforeMs = Number(revokedBeforeRaw);
-        const tokenIssuedAtMs =
-          typeof payload.issuedAtMs === 'number'
-            ? payload.issuedAtMs
-            : typeof payload.iat === 'number'
-              ? payload.iat * 1000
-              : 0;
-        if (Number.isFinite(revokedBeforeMs) && tokenIssuedAtMs < revokedBeforeMs) {
-          return true;
-        }
+    if (revokedBeforeRaw) {
+      const revokedBeforeMs = Number(revokedBeforeRaw);
+      const tokenIssuedAtMs =
+        typeof payload.issuedAtMs === 'number'
+          ? payload.issuedAtMs
+          : typeof payload.iat === 'number'
+            ? payload.iat * 1000
+            : 0;
+      if (Number.isFinite(revokedBeforeMs) && tokenIssuedAtMs < revokedBeforeMs) {
+        return true;
       }
     }
 

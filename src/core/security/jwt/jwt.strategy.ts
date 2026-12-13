@@ -31,23 +31,21 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
     }
 
     async validate(payload: IJwtPayload) {
-        if (await this.authJwtService.isAccessTokenRevoked(payload)) {
-            throw new UnauthorizedException('Phiên đăng nhập đã hết hiệu lực hoặc đã bị thu hồi.');
-        }
+        const user = await this.authJwtService.resolveActiveUser(payload, (id) =>
+            this.prisma.user.findUnique({
+                where: { id },
+                select: {
+                    id: true,
+                    email: true,
+                    role: true,
+                    branchId: true,
+                    isActive: true,
+                },
+            }),
+        );
 
-        const user = await this.prisma.user.findUnique({
-            where: { id: payload.sub },
-            select: {
-                id: true,
-                email: true,
-                role: true,
-                isActive: true,
-                branchId: true,
-            },
-        });
-
-        if (!user || !user.isActive) {
-            throw new UnauthorizedException('Tài khoản không tồn tại hoặc đã bị vô hiệu hóa.');
+        if (!user) {
+            throw new UnauthorizedException('Phiên đăng nhập không hợp lệ hoặc tài khoản đã bị vô hiệu hóa.');
         }
 
         return {

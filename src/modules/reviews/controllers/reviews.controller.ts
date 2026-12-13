@@ -21,6 +21,7 @@ import { QueryReviewDto } from '../dto/query-review.dto';
 import { ModerateReviewDto } from '../dto/moderate-review.dto';
 import { PaginationQueryDto } from 'src/core/dto/pagination-query.dto';
 import { Public } from 'src/core/common/decorators/public.decorator';
+import { PublicEdgeCache } from 'src/core/common/decorators/public-edge-cache.decorator';
 import { CurrentUser } from 'src/core/common/decorators/current-user.decorator';
 import { ResponseMessage } from 'src/core/common/decorators/response-message.decorator';
 import { Roles } from 'src/core/common/decorators/roles.decorator';
@@ -61,6 +62,7 @@ export class ReviewsController {
 
   @Get('branch-summaries')
   @Public()
+  @PublicEdgeCache(60)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Lấy điểm đánh giá trung bình và số lượt đánh giá theo từng chi nhánh' })
   @ResponseMessage('Lấy thống kê điểm đánh giá chi nhánh thành công.')
