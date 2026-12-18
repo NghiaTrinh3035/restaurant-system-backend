@@ -11,7 +11,6 @@ export interface BranchLike {
   openingTime?: string | null;
   closingTime?: string | null;
   operatingHours?: BranchOperatingHourLike[];
-  [key: string]: any;
 }
 
 export function calculateHaversineDistance(
