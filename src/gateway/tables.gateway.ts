@@ -504,7 +504,7 @@ export class TablesGateway
   /**
    * Phát sự kiện đợt gọi món mới gửi xuống màn hình Bếp chi nhánh
    */
-  notifyKitchenNewBatch(branchId: string, batchData: unknown) {
+  notifyKitchenNewBatch(branchId: string, batchData: any) {
     const kitchenRoom = `kitchen:branch:${branchId}`;
     this.server.to(kitchenRoom).emit('kitchen:new_batch', batchData);
   }
@@ -512,7 +512,7 @@ export class TablesGateway
   /**
    * Phát sự kiện cập nhật trạng thái món ăn từ Bếp (QUEUED -> PREPARING -> READY -> SERVED)
    */
-  notifyKitchenItemStatusChanged(branchId: string, tableId: string, itemData: unknown) {
+  notifyKitchenItemStatusChanged(branchId: string, tableId: string, itemData: any) {
     const kitchenRoom = `kitchen:branch:${branchId}`;
     const branchStaffRoom = `branch-staff:${branchId}`;
     const tableRoom = `table:${tableId}`;
@@ -527,7 +527,7 @@ export class TablesGateway
   /**
    * Phát sự kiện bàn vừa gửi thêm đợt món mới
    */
-  notifyTableOrderBatchCreated(branchId: string, tableId: string, data: unknown) {
+  notifyTableOrderBatchCreated(branchId: string, tableId: string, data: any) {
     const branchStaffRoom = `branch-staff:${branchId}`;
     const tableRoom = `table:${tableId}`;
 
@@ -538,7 +538,7 @@ export class TablesGateway
   /**
    * Phát sự kiện hóa đơn tạm tính của bàn được cập nhật
    */
-  notifyTableBillUpdated(branchId: string, tableId: string, invoiceData: unknown) {
+  notifyTableBillUpdated(branchId: string, tableId: string, invoiceData: any) {
     const branchStaffRoom = `branch-staff:${branchId}`;
     const tableRoom = `table:${tableId}`;
 
@@ -549,7 +549,7 @@ export class TablesGateway
   /**
    * Phát sự kiện khách tại bàn nhấn yêu cầu thanh toán
    */
-  notifyTablePaymentRequested(branchId: string, tableId: string, data: unknown) {
+  notifyTablePaymentRequested(branchId: string, tableId: string, data: any) {
     const branchStaffRoom = `branch-staff:${branchId}`;
     const tableRoom = `table:${tableId}`;
 
@@ -581,7 +581,7 @@ export class TablesGateway
   /**
    * Phát sự kiện hóa đơn bàn đã thanh toán xong
    */
-  notifyTableInvoiceClosed(branchId: string, tableId: string, data: unknown) {
+  notifyTableInvoiceClosed(branchId: string, tableId: string, data: any) {
     const branchStaffRoom = `branch-staff:${branchId}`;
     const tableRoom = `table:${tableId}`;
 
