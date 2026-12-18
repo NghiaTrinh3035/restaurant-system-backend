@@ -55,6 +55,19 @@ export class TablesService implements OnModuleInit, OnModuleDestroy {
   private static readonly AUTO_EXPIRE_LOCK_KEY = 'tables:auto-expire:interval-lock';
   private static readonly TURNOVER_EXPIRE_COOLDOWN_MS = 30 * 1000;
 
+  private static readonly ACTIVE_RESERVATION_REALTIME_SELECT = {
+    id: true,
+    reservationCode: true,
+    tableId: true,
+    reservationTables: { select: { tableId: true } },
+    reservationDate: true,
+    reservationTime: true,
+    slotDurationMinutes: true,
+    customerName: true,
+    guestCount: true,
+    status: true,
+  } satisfies Prisma.ReservationSelect;
+
   private readonly logger = new Logger(TablesService.name);
   private autoExpireInterval?: NodeJS.Timeout;
 
@@ -191,20 +204,65 @@ export class TablesService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  async createRestaurantTable(dto: CreateRestaurantTableDto) {
+  private async assertBranchExists(branchId: string): Promise<void> {
     const branch = await this.prisma.restaurantBranch.findUnique({
-      where: { id: dto.branchId },
+      where: { id: branchId },
     });
     if (!branch) {
       throw new NotFoundException('Branch not found');
     }
+  }
 
+  private async assertTableTypeExists(tableTypeId: string): Promise<void> {
     const tableType = await this.prisma.tableType.findUnique({
-      where: { id: dto.tableTypeId },
+      where: { id: tableTypeId },
     });
     if (!tableType) {
       throw new NotFoundException('Table type not found');
     }
+  }
+
+  private findActiveReservationsForRealtime(
+    today: Date,
+    scope: { branchId?: string; tableIds?: string[] },
+  ) {
+    const tableFilter: Prisma.ReservationWhereInput = scope.tableIds
+      ? {
+          OR: [
+            { tableId: { in: scope.tableIds } },
+            { reservationTables: { some: { tableId: { in: scope.tableIds } } } },
+          ],
+        }
+      : {
+          OR: [{ tableId: { not: null } }, { reservationTables: { some: {} } }],
+        };
+
+    return this.prisma.reservation.findMany({
+      where: {
+        ...(scope.branchId ? { branchId: scope.branchId } : {}),
+        AND: [
+          {
+            OR: [
+              {
+                reservationDate: today,
+                status: { in: [ReservationStatus.PENDING, ReservationStatus.CONFIRMED] },
+              },
+              {
+                status: ReservationStatus.SEATED,
+              },
+            ],
+          },
+          tableFilter,
+        ],
+      },
+      select: TablesService.ACTIVE_RESERVATION_REALTIME_SELECT,
+      orderBy: [{ reservationDate: 'asc' }, { reservationTime: 'asc' }],
+    });
+  }
+
+  async createRestaurantTable(dto: CreateRestaurantTableDto) {
+    await this.assertBranchExists(dto.branchId);
+    await this.assertTableTypeExists(dto.tableTypeId);
 
     const existingTable = await this.prisma.restaurantTable.findFirst({
       where: {
@@ -231,19 +289,8 @@ export class TablesService implements OnModuleInit, OnModuleDestroy {
   }
 
   async bulkCreateRestaurantTables(dto: BulkCreateRestaurantTableDto) {
-    const branch = await this.prisma.restaurantBranch.findUnique({
-      where: { id: dto.branchId },
-    });
-    if (!branch) {
-      throw new NotFoundException('Branch not found');
-    }
-
-    const tableType = await this.prisma.tableType.findUnique({
-      where: { id: dto.tableTypeId },
-    });
-    if (!tableType) {
-      throw new NotFoundException('Table type not found');
-    }
+    await this.assertBranchExists(dto.branchId);
+    await this.assertTableTypeExists(dto.tableTypeId);
 
     const start = dto.startNumber || 1;
     const count = dto.quantity;
@@ -405,21 +452,11 @@ status: dto.status,
     const table = await this.getRestaurantTableById(id);
 
     if (dto.branchId && dto.branchId !== table.branchId) {
-      const branch = await this.prisma.restaurantBranch.findUnique({
-        where: { id: dto.branchId },
-      });
-      if (!branch) {
-        throw new NotFoundException('Branch not found');
-      }
+      await this.assertBranchExists(dto.branchId);
     }
 
     if (dto.tableTypeId && dto.tableTypeId !== table.tableTypeId) {
-      const tableType = await this.prisma.tableType.findUnique({
-        where: { id: dto.tableTypeId },
-      });
-      if (!tableType) {
-        throw new NotFoundException('Table type not found');
-      }
+      await this.assertTableTypeExists(dto.tableTypeId);
     }
 
     const targetBranchId = dto.branchId !== undefined ? dto.branchId : table.branchId;
@@ -608,40 +645,7 @@ status: dto.status,
         },
       }),
       this.redisClient.hgetall(`table:dirty-times:${branchId}`),
-      this.prisma.reservation.findMany({
-        where: {
-          branchId,
-          AND: [
-            {
-              OR: [
-                {
-                  reservationDate: today,
-                  status: { in: [ReservationStatus.PENDING, ReservationStatus.CONFIRMED] },
-                },
-                {
-                  status: ReservationStatus.SEATED,
-                },
-              ],
-            },
-            {
-              OR: [{ tableId: { not: null } }, { reservationTables: { some: {} } }],
-            },
-          ],
-        },
-        select: {
-          id: true,
-          reservationCode: true,
-          tableId: true,
-          reservationTables: { select: { tableId: true } },
-          reservationDate: true,
-          reservationTime: true,
-          slotDurationMinutes: true,
-          customerName: true,
-          guestCount: true,
-          status: true,
-        },
-        orderBy: [{ reservationDate: 'asc' }, { reservationTime: 'asc' }],
-      }),
+      this.findActiveReservationsForRealtime(today, { branchId }),
       this.tableLockService.getActiveLocks(branchId, now.date),
     ]);
 
@@ -681,42 +685,7 @@ status: dto.status,
     const [locks, dirtyTimesList, activeReservations] = await Promise.all([
       this.tableLockService.getActiveLocks(branchId, now.date),
       Promise.all(branchIds.map((bId) => this.redisClient.hgetall(`table:dirty-times:${bId}`))),
-      this.prisma.reservation.findMany({
-        where: {
-          AND: [
-            {
-              OR: [
-                {
-                  reservationDate: today,
-                  status: { in: [ReservationStatus.PENDING, ReservationStatus.CONFIRMED] },
-                },
-                {
-                  status: ReservationStatus.SEATED,
-                },
-              ],
-            },
-            {
-              OR: [
-                { tableId: { in: tableIds } },
-                { reservationTables: { some: { tableId: { in: tableIds } } } },
-              ],
-            },
-          ],
-        },
-        select: {
-          id: true,
-          reservationCode: true,
-          tableId: true,
-          reservationTables: { select: { tableId: true } },
-          reservationDate: true,
-          reservationTime: true,
-          slotDurationMinutes: true,
-          customerName: true,
-          guestCount: true,
-          status: true,
-        },
-        orderBy: [{ reservationDate: 'asc' }, { reservationTime: 'asc' }],
-      }),
+      this.findActiveReservationsForRealtime(today, { tableIds }),
     ]);
 
     const dirtyTimesMap = new Map<string, string>();
