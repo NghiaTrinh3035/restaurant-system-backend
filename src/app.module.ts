@@ -22,6 +22,7 @@ import { KitchenModule } from './modules/kitchen/kitchen.module';
 import { NotificationsModule } from './modules/notifications/notifications.module';
 import { UploadsModule } from './modules/uploads/uploads.module';
 import { StatisticsModule } from './modules/statistics/statistics.module';
+import { HealthModule } from './modules/health/health.module';
 import { NgrokTunnelService } from './core/ngrok/ngrok-tunnel.service';
 
 @Module({
@@ -62,6 +63,7 @@ import { NgrokTunnelService } from './core/ngrok/ngrok-tunnel.service';
     NotificationsModule,
     UploadsModule,
     StatisticsModule,
+    HealthModule,
   ],
   controllers: [],
   providers: [
