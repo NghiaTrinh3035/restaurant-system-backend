@@ -68,68 +68,6 @@ function formatCurrency(amount: unknown): string {
   );
 }
 
-function buildStaffReservationData(
-  reservation: ReservationNotificationSource,
-  dateStr: string,
-  extra: Prisma.InputJsonObject,
-): Prisma.InputJsonObject {
-  return {
-    reservationId: reservation.id,
-    reservationCode: reservation.reservationCode,
-    branchId: reservation.branchId,
-    customerName: reservation.customerName,
-    customerPhone: reservation.customerPhone,
-    guestCount: reservation.guestCount,
-    reservationDate: dateStr,
-    reservationTime: reservation.reservationTime,
-    ...extra,
-  };
-}
-
-function buildCustomerReservationPayload(
-  reservation: ReservationNotificationSource,
-  params: {
-    type: NotificationType;
-    title: string;
-    body: string;
-    dateStr: string;
-    branchName: string;
-    status: ReservationStatus;
-    extraData?: Prisma.InputJsonObject;
-  },
-): BuiltNotificationPayload {
-  return {
-    branchId: reservation.branchId,
-    type: params.type,
-    category: 'RESERVATION',
-    title: params.title,
-    body: params.body,
-    link: `/profile?tab=reservations&code=${encodeURIComponent(reservation.reservationCode)}`,
-    data: {
-      reservationId: reservation.id,
-      reservationCode: reservation.reservationCode,
-      branchId: reservation.branchId,
-      branchName: params.branchName,
-      reservationDate: params.dateStr,
-      reservationTime: reservation.reservationTime,
-      status: params.status,
-      ...params.extraData,
-    },
-  };
-}
-
-function buildPaymentTargetMeta(
-  targetType: 'RESERVATION' | 'PICKUP',
-  targetCode?: string | null,
-): { link: string; targetLabel: string } {
-  const tab = targetType === 'PICKUP' ? 'pickup-orders' : 'reservations';
-  const querySuffix = targetCode ? `&code=${encodeURIComponent(targetCode)}` : '';
-  return {
-    link: `/profile?tab=${tab}${querySuffix}`,
-    targetLabel: targetType === 'PICKUP' ? 'đơn mang về' : 'đơn đặt bàn',
-  };
-}
-
 // ==========================================
 // 1. ĐẶT BÀN (RESERVATIONS)
 // ==========================================
@@ -149,10 +87,18 @@ export function buildStaffReservationCreatedNotification(
     title: `Đơn đặt bàn mới #${reservation.reservationCode}`,
     body: `Khách ${reservation.customerName} (${reservation.customerPhone}) vừa đặt bàn cho ${reservation.guestCount} người lúc ${reservation.reservationTime} ngày ${viDate}${tableSuffix}.`,
     link: `/staff/reservations?code=${encodeURIComponent(reservation.reservationCode)}`,
-    data: buildStaffReservationData(reservation, dateStr, {
+    data: {
+      reservationId: reservation.id,
+      reservationCode: reservation.reservationCode,
+      branchId: reservation.branchId,
+      customerName: reservation.customerName,
+      customerPhone: reservation.customerPhone,
+      guestCount: reservation.guestCount,
+      reservationDate: dateStr,
+      reservationTime: reservation.reservationTime,
       tableName: tableName || null,
       status: reservation.status,
-    }),
+    },
   };
 }
 
@@ -172,10 +118,18 @@ export function buildStaffReservationCancelledNotification(
     title: `Khách hủy đặt bàn #${reservation.reservationCode}`,
     body: `Khách ${reservation.customerName} (${reservation.customerPhone}) đã hủy lịch hẹn lúc ${reservation.reservationTime} ngày ${viDate}${reasonSuffix}.`,
     link: `/staff/reservations?code=${encodeURIComponent(reservation.reservationCode)}`,
-    data: buildStaffReservationData(reservation, dateStr, {
+    data: {
+      reservationId: reservation.id,
+      reservationCode: reservation.reservationCode,
+      branchId: reservation.branchId,
+      customerName: reservation.customerName,
+      customerPhone: reservation.customerPhone,
+      guestCount: reservation.guestCount,
+      reservationDate: dateStr,
+      reservationTime: reservation.reservationTime,
       status: ReservationStatus.CANCELLED,
       reason: finalReason,
-    }),
+    },
   };
 }
 
@@ -188,18 +142,25 @@ export function buildCustomerReservationConfirmedNotification(
   const { tableName } = formatReservationTableNames(reservation);
   const tableSuffix = tableName ? ` tại Bàn ${tableName}` : '';
 
-  return buildCustomerReservationPayload(reservation, {
+  return {
+    branchId: reservation.branchId,
     type: NotificationType.RESERVATION_CONFIRMED,
+    category: 'RESERVATION',
     title: `Đặt bàn #${reservation.reservationCode} đã được xác nhận!`,
     body: `Lịch hẹn của bạn tại ${branchName}${tableSuffix} lúc ${reservation.reservationTime} ngày ${viDate} đã được xác nhận. Mã QR Check-in đã được gửi qua email của bạn.`,
-    dateStr,
-    branchName,
-    status: ReservationStatus.CONFIRMED,
-    extraData: {
+    link: `/profile?tab=reservations&code=${encodeURIComponent(reservation.reservationCode)}`,
+    data: {
+      reservationId: reservation.id,
+      reservationCode: reservation.reservationCode,
+      branchId: reservation.branchId,
+      branchName,
       guestCount: reservation.guestCount,
+      reservationDate: dateStr,
+      reservationTime: reservation.reservationTime,
       tableName: tableName || null,
+      status: ReservationStatus.CONFIRMED,
     },
-  });
+  };
 }
 
 export function buildCustomerReservationCancelledNotification(
@@ -212,17 +173,24 @@ export function buildCustomerReservationCancelledNotification(
   const finalReason = reason || reservation.cancelledReason || null;
   const reasonSuffix = finalReason ? ` (${finalReason})` : '';
 
-  return buildCustomerReservationPayload(reservation, {
+  return {
+    branchId: reservation.branchId,
     type: NotificationType.RESERVATION_CANCELLED,
+    category: 'RESERVATION',
     title: `Đơn đặt bàn #${reservation.reservationCode} đã bị hủy`,
     body: `Lịch đặt bàn của bạn tại ${branchName} lúc ${reservation.reservationTime} ngày ${viDate} đã bị hủy${reasonSuffix}.`,
-    dateStr,
-    branchName,
-    status: ReservationStatus.CANCELLED,
-    extraData: {
+    link: `/profile?tab=reservations&code=${encodeURIComponent(reservation.reservationCode)}`,
+    data: {
+      reservationId: reservation.id,
+      reservationCode: reservation.reservationCode,
+      branchId: reservation.branchId,
+      branchName,
+      reservationDate: dateStr,
+      reservationTime: reservation.reservationTime,
+      status: ReservationStatus.CANCELLED,
       reason: finalReason,
     },
-  });
+  };
 }
 
 export function buildCustomerReservationNoShowNotification(
@@ -232,14 +200,23 @@ export function buildCustomerReservationNoShowNotification(
   const viDate = formatViDate(reservation.reservationDate);
   const branchName = reservation.branch?.name || 'FoodHub Restaurant';
 
-  return buildCustomerReservationPayload(reservation, {
+  return {
+    branchId: reservation.branchId,
     type: NotificationType.RESERVATION_NO_SHOW,
+    category: 'RESERVATION',
     title: `Quá giờ giữ bàn đơn #${reservation.reservationCode}`,
     body: `Lịch đặt bàn tại ${branchName} lúc ${reservation.reservationTime} ngày ${viDate} đã được ghi nhận vắng mặt do quá thời gian giữ bàn.`,
-    dateStr,
-    branchName,
-    status: ReservationStatus.NO_SHOW,
-  });
+    link: `/profile?tab=reservations&code=${encodeURIComponent(reservation.reservationCode)}`,
+    data: {
+      reservationId: reservation.id,
+      reservationCode: reservation.reservationCode,
+      branchId: reservation.branchId,
+      branchName,
+      reservationDate: dateStr,
+      reservationTime: reservation.reservationTime,
+      status: ReservationStatus.NO_SHOW,
+    },
+  };
 }
 
 export function buildCustomerReservationReminderNotification(
@@ -249,17 +226,24 @@ export function buildCustomerReservationReminderNotification(
   const viDate = formatViDate(reservation.reservationDate);
   const branchName = reservation.branch?.name || 'FoodHub Restaurant';
 
-  return buildCustomerReservationPayload(reservation, {
+  return {
+    branchId: reservation.branchId,
     type: NotificationType.RESERVATION_REMINDER,
+    category: 'RESERVATION',
     title: `Nhắc lịch hẹn dùng bữa lúc ${reservation.reservationTime}`,
     body: `Bạn có lịch đặt bàn #${reservation.reservationCode} (${reservation.guestCount} khách) tại ${branchName} vào lúc ${reservation.reservationTime} ngày ${viDate}. Hẹn gặp bạn tại nhà hàng!`,
-    dateStr,
-    branchName,
-    status: reservation.status,
-    extraData: {
+    link: `/profile?tab=reservations&code=${encodeURIComponent(reservation.reservationCode)}`,
+    data: {
+      reservationId: reservation.id,
+      reservationCode: reservation.reservationCode,
+      branchId: reservation.branchId,
+      branchName,
       guestCount: reservation.guestCount,
+      reservationDate: dateStr,
+      reservationTime: reservation.reservationTime,
+      status: reservation.status,
     },
-  });
+  };
 }
 
 export function buildStaffReservationPreOrderUpdatedNotification(
@@ -699,7 +683,10 @@ export function buildCustomerPaymentFailedNotification(params: {
   targetType: 'RESERVATION' | 'PICKUP';
   reason?: string | null;
 }): BuiltNotificationPayload {
-  const { link, targetLabel } = buildPaymentTargetMeta(params.targetType, params.targetCode);
+  const link =
+    params.targetType === 'PICKUP'
+      ? `/profile?tab=pickup-orders${params.targetCode ? `&code=${encodeURIComponent(params.targetCode)}` : ''}`
+      : `/profile?tab=reservations${params.targetCode ? `&code=${encodeURIComponent(params.targetCode)}` : ''}`;
 
   return {
     branchId: params.branchId || null,
@@ -708,7 +695,7 @@ export function buildCustomerPaymentFailedNotification(params: {
     title: `Thanh toán ${params.transactionCode} không thành công`,
     body:
       params.reason ||
-      `Giao dịch ${formatCurrency(params.amount)} cho ${targetLabel} ${params.targetCode || ''} chưa hoàn tất.`,
+      `Giao dịch ${formatCurrency(params.amount)} cho ${params.targetType === 'PICKUP' ? 'đơn mang về' : 'đơn đặt bàn'} ${params.targetCode || ''} chưa hoàn tất.`,
     link,
     data: {
       transactionCode: params.transactionCode,
@@ -726,14 +713,17 @@ export function buildCustomerPaymentRefundedNotification(params: {
   targetType: 'RESERVATION' | 'PICKUP';
   reason?: string | null;
 }): BuiltNotificationPayload {
-  const { link, targetLabel } = buildPaymentTargetMeta(params.targetType, params.targetCode);
+  const link =
+    params.targetType === 'PICKUP'
+      ? `/profile?tab=pickup-orders${params.targetCode ? `&code=${encodeURIComponent(params.targetCode)}` : ''}`
+      : `/profile?tab=reservations${params.targetCode ? `&code=${encodeURIComponent(params.targetCode)}` : ''}`;
 
   return {
     branchId: params.branchId || null,
     type: NotificationType.PAYMENT_REFUNDED,
     category: 'PAYMENT',
     title: `Đã ghi nhận hoàn tiền ${formatCurrency(params.amount)}`,
-    body: `Giao dịch thanh toán cho ${targetLabel} ${params.targetCode || ''} đã được chuyển trạng thái hoàn tiền${params.reason ? ` (${params.reason})` : ''}.`,
+    body: `Giao dịch thanh toán cho ${params.targetType === 'PICKUP' ? 'đơn mang về' : 'đơn đặt bàn'} ${params.targetCode || ''} đã được chuyển trạng thái hoàn tiền${params.reason ? ` (${params.reason})` : ''}.`,
     link,
     data: {
       amount: params.amount,
