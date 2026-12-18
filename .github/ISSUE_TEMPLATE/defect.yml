@@ -1,0 +1,67 @@
+name: Báo lỗi (Defect)
+description: Ghi nhận một lỗi phần mềm để theo dõi theo quy trình quản lý defect
+title: "[Bug] "
+labels: ["defect"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: Mô tả lỗi
+      description: Lỗi gì, xảy ra ở chức năng nào.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Các bước tái hiện
+      placeholder: |
+        1. Vào trang ...
+        2. Bấm ...
+        3. Thấy ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Kết quả mong đợi
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Kết quả thực tế
+      description: Kèm ảnh chụp, log hoặc mã lỗi nếu có.
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: Mức độ
+      description: Sau khi tạo, gắn nhãn severity tương ứng.
+      options:
+        - Critical - chặn chức năng chính, mất dữ liệu hoặc lỗ hổng bảo mật
+        - Major - sai chức năng quan trọng, có cách tạm vượt qua
+        - Minor - lỗi giao diện hoặc ảnh hưởng nhỏ
+    validations:
+      required: true
+  - type: dropdown
+    id: found
+    attributes:
+      label: Nơi phát hiện
+      options:
+        - CI
+        - Rà soát mã nguồn
+        - Production
+        - Thực nghiệm người dùng
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Môi trường
+      placeholder: "Production / local; trình duyệt, thiết bị; commit"
+  - type: textarea
+    id: fix
+    attributes:
+      label: Hướng sửa và kiểm thử hồi quy
+      description: Điền khi sửa; PR sửa lỗi ghi "Fixes #<số issue>" để tự đóng issue.
