@@ -1,4 +1,4 @@
-name: Build and Deploy Backend to OCI A1
+name: Backend CI/CD
 
 on:
   push:
@@ -16,7 +16,7 @@ env:
 
 jobs:
   lint:
-    name: 1. Lint & Code Quality
+    name: Lint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -61,7 +61,7 @@ jobs:
         run: npm run build
 
   test:
-    name: 3. Automated Test & Coverage
+    name: Test & Coverage
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -90,7 +90,7 @@ jobs:
           path: coverage/
 
   security:
-    name: 4. Security & Secret Scan
+    name: Security & Secret Scan
     runs-on: ubuntu-latest
     steps:
       - name: Checkout full history for secret scan
@@ -125,7 +125,7 @@ jobs:
           path: npm-audit-backend.json
 
   deploy:
-    name: 5-6. Build ARM64 Image & Deploy to OCI A1
+    name: Docker Build & Deploy (OCI A1)
     needs: [build]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest

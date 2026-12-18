@@ -16,7 +16,7 @@ env:
 
 jobs:
   probe:
-    name: Health check production
+    name: Probe Production
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
