@@ -48,7 +48,7 @@ export interface SendMailOptions {
     contentType?: string;
   }>;
   type?: string;
-  data?: Record<string, any>;
+  data?: Record<string, unknown>;
   senderName?: string;
 }
 
@@ -99,7 +99,7 @@ export class MailService {
         ...(options.attachments ? { attachments: options.attachments } : {}),
       });
       this.logger.log(`[Development] Đã gửi email [${type}] thành công tới ${options.to} qua SMTP`);
-    } catch (error: any) {
+    } catch (error: unknown) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       this.logger.error(`Lỗi gửi mail qua SMTP tới ${options.to}: ${errorMessage}`);
 
