@@ -1,0 +1,109 @@
+name: Uptime Monitor
+
+on:
+  schedule:
+    # GitHub có thể trễ vài phút so với lịch cron
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+env:
+  API_HEALTH_URL: https://foodhub-api.hcmute.id.vn/api/health
+  FRONTEND_URL: https://foodhub.hcmute.id.vn
+  INCIDENT_LABEL: incident
+
+jobs:
+  probe:
+    name: Health check production
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      # Không bắt buộc; nếu chưa cấu hình secret thì bỏ qua bước gửi Discord
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+    steps:
+      - name: Probe API and frontend
+        id: probe
+        run: |
+          probe() {
+            local name="$1" url="$2"
+            # Thử 3 lần để tránh báo động giả do mạng chập chờn
+            for i in 1 2 3; do
+              CODE=$(curl -s -o /tmp/body.txt -w '%{http_code} %{time_total}' --max-time 10 "$url") || CODE="000 0"
+              STATUS=${CODE%% *}
+              TIME=${CODE##* }
+              if [ "$STATUS" = "200" ]; then
+                echo "| $name | $STATUS | ${TIME}s | OK |" >> "$GITHUB_STEP_SUMMARY"
+                return 0
+              fi
+              sleep 15
+            done
+            echo "| $name | $STATUS | ${TIME}s | LỖI |" >> "$GITHUB_STEP_SUMMARY"
+            echo "$name trả về HTTP $STATUS" >> /tmp/failures.txt
+            return 1
+          }
+
+          echo "| Dịch vụ | HTTP | Thời gian | Kết quả |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          : > /tmp/failures.txt
+          probe "API /api/health" "$API_HEALTH_URL" || true
+          probe "Frontend" "$FRONTEND_URL" || true
+
+          if [ -s /tmp/failures.txt ]; then
+            {
+              echo "details<<EOF"
+              cat /tmp/failures.txt
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            echo "healthy=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "healthy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update incident issue
+        if: steps.probe.outputs.healthy == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DETAILS: ${{ steps.probe.outputs.details }}
+        run: |
+          gh label create "$INCIDENT_LABEL" --repo "$GITHUB_REPOSITORY" --color B60205 --description "Sự cố production do Uptime Monitor phát hiện" 2>/dev/null || true
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          NOW=$(TZ=Asia/Ho_Chi_Minh date '+%d/%m/%Y %H:%M')
+          OPEN=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$INCIDENT_LABEL" --state open --json number --jq '.[0].number')
+          if [ -n "$OPEN" ]; then
+            gh issue comment "$OPEN" --repo "$GITHUB_REPOSITORY" --body "Vẫn lỗi lúc $NOW: $DETAILS ([log]($RUN_URL))"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --label "$INCIDENT_LABEL" \
+              --title "[Sự cố] Production không phản hồi ($NOW)" \
+              --body "Uptime Monitor phát hiện lỗi lúc $NOW.
+
+          $DETAILS
+
+          Log: $RUN_URL"
+          fi
+
+      - name: Send Discord alert
+        if: steps.probe.outputs.healthy == 'false' && env.DISCORD_WEBHOOK_URL != ''
+        env:
+          DETAILS: ${{ steps.probe.outputs.details }}
+        run: |
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          jq -n --arg content ":rotating_light: **FoodHub production lỗi**
+          $DETAILS
+          $RUN_URL" '{content: $content}' \
+            | curl -fsS -H 'Content-Type: application/json' -d @- "$DISCORD_WEBHOOK_URL"
+
+      - name: Close incident when recovered
+        if: steps.probe.outputs.healthy == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOW=$(TZ=Asia/Ho_Chi_Minh date '+%d/%m/%Y %H:%M')
+          for n in $(gh issue list --repo "$GITHUB_REPOSITORY" --label "$INCIDENT_LABEL" --state open --json number --jq '.[].number'); do
+            gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Đã phục hồi lúc $NOW."
+          done
+
+      - name: Fail run on incident
+        if: steps.probe.outputs.healthy == 'false'
+        run: exit 1
