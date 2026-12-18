@@ -40,8 +40,12 @@ COPY --from=builder /usr/src/app/dist ./dist
 # Đặt biến môi trường mặc định là production
 ENV NODE_ENV=production
 
-# Render sẽ cung cấp biến môi trường PORT, nếu không có thì dùng 3000
+# PORT được nạp từ .env lúc chạy container; 3000 là cổng dùng trên OCI A1
 EXPOSE 3000
+
+# Docker đánh dấu container unhealthy nếu /api/health lỗi 3 lần liên tiếp; pipeline dựa vào trạng thái này để rollback
+HEALTHCHECK --interval=15s --timeout=5s --start-period=30s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + process.env.PORT + '/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 # Lệnh khởi chạy
 CMD ["node", "dist/main"]
