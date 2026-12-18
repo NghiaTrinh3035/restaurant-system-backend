@@ -39,32 +39,6 @@ import {
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const PICKUP_PAYMENT_SUMMARY_INCLUDE = {
-  select: {
-    id: true,
-    transactionCode: true,
-    provider: true,
-    status: true,
-    amount: true,
-    paidAt: true,
-    refundedAt: true,
-    refundReason: true,
-  },
-  orderBy: { createdAt: 'desc' as const },
-} satisfies Prisma.PickupOrder$paymentsArgs;
-
-const PICKUP_LIST_INCLUDE = {
-  branch: { select: { id: true, name: true, phone: true, streetAddress: true } },
-  items: { include: { menuItem: true } },
-  payments: PICKUP_PAYMENT_SUMMARY_INCLUDE,
-} satisfies Prisma.PickupOrderInclude;
-
-const PICKUP_DETAIL_INCLUDE = {
-  branch: true,
-  items: { include: { menuItem: true } },
-  payments: PICKUP_PAYMENT_SUMMARY_INCLUDE,
-} satisfies Prisma.PickupOrderInclude;
-
 const VALID_PICKUP_TRANSITIONS: Record<PickupOrderStatus, PickupOrderStatus[]> = {
   [PickupOrderStatus.PENDING]: [
     PickupOrderStatus.CONFIRMED,
@@ -145,54 +119,6 @@ export class PickupOrdersService {
       orConditions.push({ id: clean });
     }
     return { OR: orConditions };
-  }
-
-  private async findPaginatedPickupOrders(
-    where: Prisma.PickupOrderWhereInput,
-    page: number,
-    limit: number,
-  ) {
-    const skip = (page - 1) * limit;
-    const [items, totalItems] = await Promise.all([
-      this.prisma.pickupOrder.findMany({
-        where,
-        skip,
-        take: limit,
-        orderBy: [{ pickupDate: 'desc' }, { pickupTime: 'desc' }],
-        include: PICKUP_LIST_INCLUDE,
-      }),
-      this.prisma.pickupOrder.count({ where }),
-    ]);
-
-    return { items, totalItems };
-  }
-
-  private async expirePendingAndRefundPayments(
-    tx: Prisma.TransactionClient,
-    pickupOrderId: string,
-    refundReason: string,
-  ): Promise<void> {
-    await tx.paymentTransaction.updateMany({
-      where: { pickupOrderId, status: PaymentStatus.PENDING },
-      data: { status: PaymentStatus.EXPIRED },
-    });
-    await this.paymentsService.markRefunded({ pickupOrderId }, refundReason, tx);
-  }
-
-  private buildPickupEmailBaseInfo(order: {
-    customerName: string;
-    orderCode: string;
-    pickupTime: string;
-    branch?: { name: string; streetAddress?: string | null; address?: string | null; phone?: string | null } | null;
-  }) {
-    return {
-      customerName: order.customerName,
-      orderCode: order.orderCode,
-      branchName: order.branch?.name || 'FoodHub Restaurant',
-      branchAddress: order.branch?.streetAddress || order.branch?.address || null,
-      branchPhone: order.branch?.phone || null,
-      pickupTime: order.pickupTime,
-    };
   }
 
   async createPickupOrder(
@@ -363,8 +289,14 @@ export class PickupOrdersService {
 
         this.mailService
           .sendPickupOrderInvoiceEmail(recipientEmail, {
-            ...this.buildPickupEmailBaseInfo(createdOrder),
+            customerName: createdOrder.customerName,
+            orderCode: createdOrder.orderCode,
+            branchName: createdOrder.branch?.name || 'FoodHub Restaurant',
+            branchAddress:
+              createdOrder.branch?.streetAddress || createdOrder.branch?.address || null,
+            branchPhone: createdOrder.branch?.phone || null,
             pickupDate: dateStr,
+            pickupTime: createdOrder.pickupTime,
             items: (createdOrder.items || []).map((i) => ({
               name: i.menuItem?.name || 'Món ăn',
               quantity: i.quantity,
@@ -448,7 +380,34 @@ export class PickupOrdersService {
 
     const page = query.page || 1;
     const limit = query.limit || 10;
-    const { items, totalItems } = await this.findPaginatedPickupOrders(where, page, limit);
+    const skip = (page - 1) * limit;
+
+    const [items, totalItems] = await Promise.all([
+      this.prisma.pickupOrder.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: [{ pickupDate: 'desc' }, { pickupTime: 'desc' }],
+        include: {
+          branch: { select: { id: true, name: true, phone: true, streetAddress: true } },
+          items: { include: { menuItem: true } },
+          payments: {
+            select: {
+              id: true,
+              transactionCode: true,
+              provider: true,
+              status: true,
+              amount: true,
+              paidAt: true,
+              refundedAt: true,
+              refundReason: true,
+            },
+            orderBy: { createdAt: 'desc' },
+          },
+        },
+      }),
+      this.prisma.pickupOrder.count({ where }),
+    ]);
 
     return {
       items,
@@ -459,11 +418,38 @@ export class PickupOrdersService {
   async getMyPickupOrders(user: ICurrentUser, query: PaginationQueryDto) {
     const page = query.page || 1;
     const limit = query.limit || 10;
-    const { items, totalItems } = await this.findPaginatedPickupOrders(
-      { userId: user.id },
-      page,
-      limit,
-    );
+    const skip = (page - 1) * limit;
+
+    const where: Prisma.PickupOrderWhereInput = {
+      userId: user.id,
+    };
+
+    const [items, totalItems] = await Promise.all([
+      this.prisma.pickupOrder.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: [{ pickupDate: 'desc' }, { pickupTime: 'desc' }],
+        include: {
+          branch: { select: { id: true, name: true, phone: true, streetAddress: true } },
+          items: { include: { menuItem: true } },
+          payments: {
+            select: {
+              id: true,
+              transactionCode: true,
+              provider: true,
+              status: true,
+              amount: true,
+              paidAt: true,
+              refundedAt: true,
+              refundReason: true,
+            },
+            orderBy: { createdAt: 'desc' },
+          },
+        },
+      }),
+      this.prisma.pickupOrder.count({ where }),
+    ]);
 
     const enriched = items.map((order) => {
       const qrPayload = this.buildQrPayload(order);
@@ -487,7 +473,23 @@ export class PickupOrdersService {
   async getPickupOrderById(id: string, user?: ICurrentUser) {
     const order = await this.prisma.pickupOrder.findFirst({
       where: this.buildOrderLookupWhere(id, !user),
-      include: PICKUP_DETAIL_INCLUDE,
+      include: {
+        branch: true,
+        items: { include: { menuItem: true } },
+        payments: {
+          select: {
+            id: true,
+            transactionCode: true,
+            provider: true,
+            status: true,
+            amount: true,
+            paidAt: true,
+            refundedAt: true,
+            refundReason: true,
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
     });
 
     if (!order) {
@@ -547,11 +549,31 @@ export class PickupOrdersService {
         throw new ConflictException('Trạng thái đơn hàng vừa thay đổi, không thể hủy.');
       }
 
-      await this.expirePendingAndRefundPayments(tx, order.id, refundReason);
+      await tx.paymentTransaction.updateMany({
+        where: { pickupOrderId: order.id, status: PaymentStatus.PENDING },
+        data: { status: PaymentStatus.EXPIRED },
+      });
+      await this.paymentsService.markRefunded({ pickupOrderId: order.id }, refundReason, tx);
 
       return tx.pickupOrder.findUniqueOrThrow({
         where: { id: order.id },
-        include: PICKUP_DETAIL_INCLUDE,
+        include: {
+          branch: true,
+          items: { include: { menuItem: true } },
+          payments: {
+            select: {
+              id: true,
+              transactionCode: true,
+              provider: true,
+              status: true,
+              amount: true,
+              paidAt: true,
+              refundedAt: true,
+              refundReason: true,
+            },
+            orderBy: { createdAt: 'desc' },
+          },
+        },
       });
     });
 
@@ -623,10 +645,14 @@ export class PickupOrdersService {
       }
 
       if (dto.status === PickupOrderStatus.CANCELLED) {
-        await this.expirePendingAndRefundPayments(
-          tx,
-          order.id,
+        await tx.paymentTransaction.updateMany({
+          where: { pickupOrderId: order.id, status: PaymentStatus.PENDING },
+          data: { status: PaymentStatus.EXPIRED },
+        });
+        await this.paymentsService.markRefunded(
+          { pickupOrderId: order.id },
           dto.cancelledReason || 'Nhà hàng hủy đơn',
+          tx,
         );
       }
 
@@ -654,8 +680,13 @@ export class PickupOrdersService {
 
       this.mailService
         .sendPickupOrderPreparingEmail(recipientEmail, {
-          ...this.buildPickupEmailBaseInfo(updated),
+          customerName: updated.customerName,
+          orderCode: updated.orderCode,
+          branchName: updated.branch?.name || 'FoodHub Restaurant',
+          branchAddress: updated.branch?.streetAddress || updated.branch?.address || null,
+          branchPhone: updated.branch?.phone || null,
           pickupDate: dateStr,
+          pickupTime: updated.pickupTime,
           itemCount: updated.items?.length || 0,
           items: (updated.items || []).map((i) => ({
             name: i.menuItem?.name || 'Món ăn',
@@ -671,7 +702,12 @@ export class PickupOrdersService {
     if (dto.status === PickupOrderStatus.READY && recipientEmail && emailAllowed) {
       this.mailService
         .sendPickupOrderReadyEmail(recipientEmail, {
-          ...this.buildPickupEmailBaseInfo(updated),
+          customerName: updated.customerName,
+          orderCode: updated.orderCode,
+          branchName: updated.branch?.name || 'FoodHub Restaurant',
+          branchAddress: updated.branch?.streetAddress || updated.branch?.address || null,
+          branchPhone: updated.branch?.phone || null,
+          pickupTime: updated.pickupTime,
           totalAmount: Number(updated.totalAmount),
           itemCount: updated.items?.length || 0,
         })
@@ -715,7 +751,23 @@ export class PickupOrdersService {
 
     const order = await this.prisma.pickupOrder.findFirst({
       where: this.buildOrderLookupWhere(cleanCode),
-      include: PICKUP_DETAIL_INCLUDE,
+      include: {
+        branch: true,
+        items: { include: { menuItem: true } },
+        payments: {
+          select: {
+            id: true,
+            transactionCode: true,
+            provider: true,
+            status: true,
+            amount: true,
+            paidAt: true,
+            refundedAt: true,
+            refundReason: true,
+          },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
     });
 
     if (!order) {
