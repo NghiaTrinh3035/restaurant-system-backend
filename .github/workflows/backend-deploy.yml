@@ -12,6 +12,7 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
+  API_HEALTH_URL: https://foodhub-api.hcmute.id.vn/api/health
 
 jobs:
   lint:
@@ -170,16 +171,99 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Prepare docker-compose.yml for sync
+        run: echo "COMPOSE_B64=$(base64 -w 0 docker-compose.yml)" >> "$GITHUB_ENV"
+
       - name: Deploy to OCI A1 via SSH
         uses: appleboy/ssh-action@v1
         with:
           host: ${{ secrets.OCI_HOST }}
           username: ${{ secrets.OCI_USER }}
           key: ${{ secrets.OCI_SSH_KEY }}
+          envs: COMPOSE_B64
+          command_timeout: 15m
           script: |
             set -e
             echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
             cd /opt/foodhub
-            docker compose -f docker-compose.prod.yml pull backend
-            docker compose -f docker-compose.prod.yml up -d --remove-orphans
-            docker image prune -f
+            COMPOSE_FILE="docker-compose.prod.yml"
+            COMPOSE_TMP="docker-compose.prod.yml.tmp"
+            COMPOSE_BAK="docker-compose.prod.yml.bak"
+            COMPOSE="docker compose -f $COMPOSE_FILE"
+            IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
+            IMAGE=$(echo "$IMAGE" | tr '[:upper:]' '[:lower:]')
+            trap 'rm -f "$COMPOSE_TMP"' EXIT
+
+            # Ghi lại image đang chạy để quay lui nếu bản mới không healthy
+            PREV_CONTAINER=$($COMPOSE ps -q backend)
+            PREV_IMAGE=""
+            if [ -n "$PREV_CONTAINER" ]; then
+              PREV_IMAGE=$(docker inspect --format '{{.Image}}' "$PREV_CONTAINER")
+              docker tag "$PREV_IMAGE" foodhub-backend:previous
+            fi
+
+            # Kiểm tra cú pháp compose từ repo trước khi thay thế file đang chạy
+            test -n "$COMPOSE_B64"
+            echo "$COMPOSE_B64" | base64 -d > "$COMPOSE_TMP"
+            docker compose --env-file .env -f "$COMPOSE_TMP" config --quiet
+            if [ -f "$COMPOSE_FILE" ]; then
+              cp "$COMPOSE_FILE" "$COMPOSE_BAK"
+            fi
+            mv "$COMPOSE_TMP" "$COMPOSE_FILE"
+
+            wait_healthy() {
+              for i in $(seq 1 24); do
+                STATUS=$(docker inspect --format '{{.State.Health.Status}}' "$($COMPOSE ps -q backend)")
+                echo "Health check lần $i: $STATUS"
+                if [ "$STATUS" = "healthy" ]; then return 0; fi
+                if [ "$STATUS" = "unhealthy" ]; then return 1; fi
+                sleep 5
+              done
+              return 1
+            }
+
+            $COMPOSE pull backend
+            $COMPOSE up -d --remove-orphans
+
+            if wait_healthy; then
+              echo "Bản mới ${{ github.sha }} healthy."
+              rm -f "$COMPOSE_BAK"
+              docker image prune -f
+              exit 0
+            fi
+
+            echo "::error::Bản mới không healthy sau 2 phút."
+            $COMPOSE logs --tail=100 backend
+            if [ -f "$COMPOSE_BAK" ]; then
+              mv "$COMPOSE_BAK" "$COMPOSE_FILE"
+            fi
+            if [ -z "$PREV_IMAGE" ]; then
+              echo "::error::Không có image trước đó để rollback."
+              exit 1
+            fi
+            echo "Rollback về image $PREV_IMAGE và cấu hình compose trước đó"
+            docker tag foodhub-backend:previous "$IMAGE"
+            $COMPOSE up -d --remove-orphans
+            if wait_healthy; then
+              echo "::warning::Đã rollback thành công về bản trước."
+            else
+              echo "::error::Rollback cũng không healthy, cần xử lý thủ công."
+            fi
+            # Job vẫn báo lỗi để GitHub gửi email cảnh báo cho nhóm
+            exit 1
+
+      - name: Verify public health endpoint
+        run: |
+          for i in $(seq 1 6); do
+            if curl -fsS --max-time 10 "${{ env.API_HEALTH_URL }}"; then
+              echo
+              echo "### Deploy thành công" >> "$GITHUB_STEP_SUMMARY"
+              echo "- Commit: \`${{ github.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
+              echo "- Image: \`sha-${{ github.sha }}\`" >> "$GITHUB_STEP_SUMMARY"
+              echo "- Health: ${{ env.API_HEALTH_URL }} trả về 200" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::Không truy cập được health endpoint công khai qua Cloudflare Tunnel."
+          exit 1
