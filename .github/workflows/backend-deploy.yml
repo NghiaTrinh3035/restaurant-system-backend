@@ -38,7 +38,7 @@ jobs:
         run: npx eslint "src/**/*.ts" --ignore-pattern "**/*.spec.ts"
 
   build:
-    name: CI (Lint & Build)
+    name: Build
     needs: [lint, test, security]
     runs-on: ubuntu-latest
     steps:
