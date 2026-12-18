@@ -23,6 +23,7 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
 import { UploadsModule } from './modules/uploads/uploads.module';
 import { StatisticsModule } from './modules/statistics/statistics.module';
 import { HealthModule } from './modules/health/health.module';
+import { ClientLogsModule } from './modules/client-logs/client-logs.module';
 import { NgrokTunnelService } from './core/ngrok/ngrok-tunnel.service';
 
 @Module({
@@ -64,6 +65,7 @@ import { NgrokTunnelService } from './core/ngrok/ngrok-tunnel.service';
     UploadsModule,
     StatisticsModule,
     HealthModule,
+    ClientLogsModule,
   ],
   controllers: [],
   providers: [
