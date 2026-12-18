@@ -1,0 +1,5 @@
+{
+  "threshold": 3,
+  "ignore": ["**/*.spec.ts", "dist/**"],
+  "reporters": ["console"]
+}
