@@ -99,6 +99,32 @@
       "**/*.(t|j)s"
     ],
     "coverageDirectory": "../coverage",
+    "coverageReporters": [
+      "text-summary",
+      "lcov",
+      "json-summary",
+      "html"
+    ],
+    "coverageThreshold": {
+      "./src/modules/auth/": {
+        "lines": 70
+      },
+      "./src/modules/tables/": {
+        "lines": 70
+      },
+      "./src/modules/reservations/": {
+        "lines": 70
+      },
+      "./src/modules/payments/": {
+        "lines": 70
+      },
+      "./src/modules/dine-in/": {
+        "lines": 70
+      },
+      "./src/modules/kitchen/": {
+        "lines": 70
+      }
+    },
     "moduleNameMapper": {
       "^src/(.*)$": "<rootDir>/$1"
     },
