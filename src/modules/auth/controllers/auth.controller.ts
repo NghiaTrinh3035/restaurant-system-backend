@@ -14,6 +14,7 @@ import { Public } from 'src/core/common/decorators/public.decorator';
 import { ResponseMessage } from 'src/core/common/decorators/response-message.decorator';
 import { GoogleAuthGuard } from 'src/core/common/guards/google-auth.guard';
 import { ConfigService } from '@nestjs/config';
+import { trimTrailingSlashes } from 'src/core/common/helpers/url.helper';
 
 const GOOGLE_ROLE_LANDING_PATHS: Record<Role, string> = {
   [Role.ADMIN]: '/admin',
@@ -154,7 +155,7 @@ export class AuthController {
     const result = await this.authService.googleLogin(req);
     this.authCookieService.setAuthCookies(res, result.accessToken, result.refreshToken);
 
-    const frontendUrl = this.configService.getOrThrow<string>('APP_PUBLIC_URL').replace(/\/+$/, '');
+    const frontendUrl = trimTrailingSlashes(this.configService.getOrThrow<string>('APP_PUBLIC_URL'));
     const userRole = result.user.role;
     const landingPath =
       typeof userRole === 'string' && Object.prototype.hasOwnProperty.call(GOOGLE_ROLE_LANDING_PATHS, userRole)

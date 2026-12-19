@@ -81,7 +81,8 @@ export function formatReservationTableInfo(
   if (!tableName) {
     return 'Nhà hàng sẽ sắp xếp khi quý khách đến';
   }
-  return `Bàn ${escapeHtml(tableName)}${floor ? ` · Tầng ${escapeHtml(floor)}` : ''}`;
+  const floorSuffix = floor ? ` · Tầng ${escapeHtml(floor)}` : '';
+  return `Bàn ${escapeHtml(tableName)}${floorSuffix}`;
 }
 
 export function buildEmailLayout(options: EmailLayoutOptions): string {

@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+import { trimTrailingSlashes } from 'src/core/common/helpers/url.helper';
 import * as QRCode from 'qrcode';
 
 export interface ReservationQrTarget {
@@ -55,8 +56,8 @@ export function resolvePublicBackendBaseUrl(
   backendPublicUrl?: string,
   paymentCallbackBaseUrl?: string,
 ): string {
-  const primary = (backendPublicUrl || '').trim().replace(/\/+$/, '');
-  const callback = (paymentCallbackBaseUrl || '').trim().replace(/\/+$/, '');
+  const primary = trimTrailingSlashes((backendPublicUrl || '').trim());
+  const callback = trimTrailingSlashes((paymentCallbackBaseUrl || '').trim());
   const isLocalPrimary = !primary || /localhost|127\.0\.0\.1/i.test(primary);
   const isUsableCallback =
     Boolean(callback) && !/localhost|127\.0\.0\.1|your-ngrok-domain/i.test(callback);

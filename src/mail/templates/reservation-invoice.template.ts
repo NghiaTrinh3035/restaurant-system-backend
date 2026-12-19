@@ -32,6 +32,7 @@ export function buildReservationInvoiceEmailTemplate(data: ReservationInvoiceEma
   const branchName = escapeHtml(data.branchName);
   const reservationTime = escapeHtml(data.reservationTime);
   const tableName = escapeHtml(data.tableName);
+  const floorLabel = data.floor ? `(Tầng ${escapeHtml(data.floor)})` : '';
 
   const infoTableHtml = buildDetailTableHtml(
     [
@@ -60,7 +61,7 @@ export function buildReservationInvoiceEmailTemplate(data: ReservationInvoiceEma
       tableName
         ? {
             label: 'Vị trí bàn:',
-            rawValueHtml: `Bàn ${tableName} ${data.floor ? `(Tầng ${escapeHtml(data.floor)})` : ''}`,
+            rawValueHtml: `Bàn ${tableName} ${floorLabel}`,
             valueStyle: 'color: #0f172a; font-weight: 600;',
           }
         : null,

@@ -97,16 +97,28 @@ export function isSeatedReservationExpired(
   return elapsedNowMins >= expiredAtMins;
 }
 
+function resolveDirtySince(
+  status: RestaurantTableStatus,
+  dirtyTimestampStr?: string,
+): number | null {
+  if (status !== RestaurantTableStatus.DIRTY) {
+    return null;
+  }
+  return dirtyTimestampStr ? Number(dirtyTimestampStr) : Date.now();
+}
+
 function toReservationSummary(
   res: ReservationSlotMeta,
   includeStatus: boolean,
 ): TableReservationSummary {
   const slotDurationMinutes = resolveSlotDurationMinutes(res.slotDurationMinutes);
-  const reservationDateStr = res.reservationDate
-    ? res.reservationDate instanceof Date
-      ? toDateString(res.reservationDate)
-      : String(res.reservationDate).slice(0, 10)
-    : undefined;
+  let reservationDateStr: string | undefined;
+  if (res.reservationDate) {
+    reservationDateStr =
+      res.reservationDate instanceof Date
+        ? toDateString(res.reservationDate)
+        : String(res.reservationDate).slice(0, 10);
+  }
   return {
     ...(res.id ? { id: res.id } : {}),
     ...(res.reservationCode ? { reservationCode: res.reservationCode } : {}),
@@ -194,13 +206,7 @@ export function buildTableTurnoverSummary<
     else if (t.status === RestaurantTableStatus.DIRTY) dirty++;
     else if (t.status === RestaurantTableStatus.MAINTENANCE) maintenance++;
 
-    const dirtyTimestampStr = dirtyTimes[t.id];
-    const dirtySince =
-      t.status === RestaurantTableStatus.DIRTY
-        ? dirtyTimestampStr
-          ? Number(dirtyTimestampStr)
-          : Date.now()
-        : null;
+    const dirtySince = resolveDirtySince(t.status, dirtyTimes[t.id]);
 
     const currentRes = currentReservationMap.get(t.id) || null;
     const nextRes = nextReservationMap.get(t.id) || null;
@@ -245,13 +251,7 @@ export function mapTablesWithRealtimeMeta<
     const activeLock = locks.find((l) => l.tableId === t.id);
     const currentRes = currentReservationMap.get(t.id) || null;
     const nextRes = nextReservationMap.get(t.id) || null;
-    const dirtyTimestampStr = dirtyTimesMap.get(t.id);
-    const dirtySince =
-      t.status === RestaurantTableStatus.DIRTY
-        ? dirtyTimestampStr
-          ? Number(dirtyTimestampStr)
-          : Date.now()
-        : null;
+    const dirtySince = resolveDirtySince(t.status, dirtyTimesMap.get(t.id));
 
     return {
       ...t,

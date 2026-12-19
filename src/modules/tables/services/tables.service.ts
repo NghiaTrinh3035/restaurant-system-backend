@@ -734,153 +734,174 @@ status: dto.status,
     });
 
     for (const res of seatedReservations) {
-      const targetTables = new Map<
-        string,
-        { id: string; tableNumber: string; status: RestaurantTableStatus }
-      >();
-      for (const rt of res.reservationTables) {
-        targetTables.set(rt.table.id, {
-          id: rt.table.id,
-          tableNumber: rt.table.tableNumber,
-          status: rt.table.status,
-        });
-      }
-      if (res.table) {
-        targetTables.set(res.table.id, {
-          id: res.table.id,
-          tableNumber: res.table.tableNumber,
-          status: res.table.status,
-        });
-      }
-      const resTables = Array.from(targetTables.values());
-      if (resTables.length === 0) continue;
+      const resTables = this.collectReservationTables(res);
+      if (resTables.length === 0 || !isSeatedReservationExpired(res, now)) continue;
+      await this.expireSeatedReservation(res, resTables);
+    }
+  }
 
-      const duration = resolveSlotDurationMinutes(res.slotDurationMinutes);
-      if (!isSeatedReservationExpired(res, now)) continue;
+  private collectReservationTables(res: {
+    table: { id: string; tableNumber: string; status: RestaurantTableStatus } | null;
+    reservationTables: Array<{
+      table: { id: string; tableNumber: string; status: RestaurantTableStatus };
+    }>;
+  }) {
+    const targetTables = new Map<
+      string,
+      { id: string; tableNumber: string; status: RestaurantTableStatus }
+    >();
+    for (const rt of res.reservationTables) {
+      targetTables.set(rt.table.id, {
+        id: rt.table.id,
+        tableNumber: rt.table.tableNumber,
+        status: rt.table.status,
+      });
+    }
+    if (res.table) {
+      targetTables.set(res.table.id, {
+        id: res.table.id,
+        tableNumber: res.table.tableNumber,
+        status: res.table.status,
+      });
+    }
+    return Array.from(targetTables.values());
+  }
 
-      try {
-        const occupiedTables = resTables.filter(
-          (t) => t.status === RestaurantTableStatus.OCCUPIED,
+  private async expireSeatedReservation(
+    res: {
+      id: string;
+      branchId: string;
+      reservationCode: string;
+      slotDurationMinutes: number | null;
+    },
+    resTables: Array<{ id: string; tableNumber: string; status: RestaurantTableStatus }>,
+  ): Promise<void> {
+    const duration = resolveSlotDurationMinutes(res.slotDurationMinutes);
+    try {
+      const occupiedTables = resTables.filter(
+        (t) => t.status === RestaurantTableStatus.OCCUPIED,
+      );
+      const occupiedTableIds = occupiedTables.map((t) => t.id);
+
+      const outcome = await this.prisma.$transaction(async (tx) => {
+        const claim = await tx.reservation.updateMany({
+          where: { id: res.id, status: ReservationStatus.SEATED },
+          data: { status: ReservationStatus.COMPLETED },
+        });
+        if (claim.count === 0) return null;
+
+        if (occupiedTableIds.length > 0) {
+          await tx.restaurantTable.updateMany({
+            where: {
+              id: { in: occupiedTableIds },
+              status: RestaurantTableStatus.OCCUPIED,
+            },
+            data: {
+              status: RestaurantTableStatus.DIRTY,
+              note: `Hết giờ dùng bữa sau ${duration} phút — cần dọn bàn (${res.reservationCode})`,
+            },
+          });
+        }
+
+        const closedInvoices = await this.closeOpenInvoicesForExpiredReservation(tx, res.id);
+        const updatedRes = await tx.reservation.findUnique({
+          where: { id: res.id },
+          include: { branch: true, table: true, orders: { include: { menuItem: true } } },
+        });
+
+        return updatedRes ? { updatedRes, closedInvoices } : null;
+      });
+
+      if (!outcome) return;
+
+      const dirtySince = Date.now();
+      for (const tbl of occupiedTables) {
+        await this.redisClient.hset(
+          `table:dirty-times:${res.branchId}`,
+          tbl.id,
+          dirtySince.toString(),
         );
-        const occupiedTableIds = occupiedTables.map((t) => t.id);
+        await this.redisClient.hdel(`table:occupied-times:${res.branchId}`, tbl.id);
 
-        const outcome = await this.prisma.$transaction(async (tx) => {
-          const claim = await tx.reservation.updateMany({
-            where: {
-              id: res.id,
-              status: ReservationStatus.SEATED,
-            },
-            data: { status: ReservationStatus.COMPLETED },
-          });
-          if (claim.count === 0) return null;
-
-          // Chỉ chuyển các bàn đang có khách (OCCUPIED) sang Cần dọn (DIRTY), không ghi đè bàn đang bảo trì/đã dọn
-          if (occupiedTableIds.length > 0) {
-            await tx.restaurantTable.updateMany({
-              where: {
-                id: { in: occupiedTableIds },
-                status: RestaurantTableStatus.OCCUPIED,
-              },
-              data: {
-                status: RestaurantTableStatus.DIRTY,
-                note: `Hết giờ dùng bữa sau ${duration} phút — cần dọn bàn (${res.reservationCode})`,
-              },
-            });
-          }
-
-          // Đóng các hóa đơn còn mở gắn với đơn đặt bàn này để lượt khách tiếp theo không bị dính hóa đơn cũ
-          const openInvoices = await tx.invoice.findMany({
-            where: {
-              reservationId: res.id,
-              status: { in: [InvoiceStatus.OPEN, InvoiceStatus.PAYMENT_PENDING] },
-            },
-            include: { batches: { select: { id: true } } },
-          });
-
-          const closedInvoices: Array<{
-            id: string;
-            branchId: string;
-            tableId: string;
-            invoiceCode: string;
-            finalAmount: number;
-          }> = [];
-          const closedAt = new Date();
-
-          for (const inv of openInvoices) {
-            const nextInvoiceStatus =
-              inv.batches.length > 0 ? InvoiceStatus.PAID : InvoiceStatus.CANCELLED;
-            const invClaim = await tx.invoice.updateMany({
-              where: {
-                id: inv.id,
-                status: { in: [InvoiceStatus.OPEN, InvoiceStatus.PAYMENT_PENDING] },
-              },
-              data: {
-                status: nextInvoiceStatus,
-                ...(nextInvoiceStatus === InvoiceStatus.PAID && !inv.paymentMethod
-                  ? { paymentMethod: 'CASH' }
-                  : {}),
-                closedAt,
-              },
-            });
-            if (invClaim.count > 0) {
-              closedInvoices.push({
-                id: inv.id,
-                branchId: inv.branchId,
-                tableId: inv.tableId,
-                invoiceCode: inv.invoiceCode,
-                finalAmount: Number(inv.finalAmount),
-              });
-            }
-          }
-
-          const updatedRes = await tx.reservation.findUnique({
-            where: { id: res.id },
-            include: { branch: true, table: true, orders: { include: { menuItem: true } } },
-          });
-
-          return updatedRes ? { updatedRes, closedInvoices } : null;
+        this.tablesGateway?.notifyTableStatusChanged(res.branchId, {
+          id: tbl.id,
+          status: RestaurantTableStatus.DIRTY,
+          dirtySince,
+          tableNumber: tbl.tableNumber,
+          note: `Hết giờ dùng bữa — cần dọn bàn (${res.reservationCode})`,
         });
+      }
 
-        if (!outcome) continue;
-
-        const dirtySince = Date.now();
-        for (const tbl of occupiedTables) {
-          await this.redisClient.hset(
-            `table:dirty-times:${res.branchId}`,
-            tbl.id,
-            dirtySince.toString(),
-          );
-          await this.redisClient.hdel(`table:occupied-times:${res.branchId}`, tbl.id);
-
-          this.tablesGateway?.notifyTableStatusChanged(res.branchId, {
-            id: tbl.id,
-            status: RestaurantTableStatus.DIRTY,
-            dirtySince,
-            tableNumber: tbl.tableNumber,
-            note: `Hết giờ dùng bữa — cần dọn bàn (${res.reservationCode})`,
-          });
-        }
-
-        for (const closedInv of outcome.closedInvoices) {
-          this.tablesGateway?.notifyTableInvoiceClosed(closedInv.branchId, closedInv.tableId, {
-            invoiceId: closedInv.id,
-            invoiceCode: closedInv.invoiceCode,
-            finalAmount: closedInv.finalAmount,
-          });
-        }
-
-        this.tablesGateway?.notifyReservationUpdated(res.branchId, outcome.updatedRes);
-        this.notificationsService.onReservationAutoCompleted(outcome.updatedRes).catch((err) => {
-          this.logger.warn(
-            `[Notification] Gửi thông báo tự động kết thúc bữa ăn thất bại (${res.reservationCode}): ${err instanceof Error ? err.message : String(err)}`,
-          );
+      for (const closedInv of outcome.closedInvoices) {
+        this.tablesGateway?.notifyTableInvoiceClosed(closedInv.branchId, closedInv.tableId, {
+          invoiceId: closedInv.id,
+          invoiceCode: closedInv.invoiceCode,
+          finalAmount: closedInv.finalAmount,
         });
-      } catch (err) {
+      }
+
+      this.tablesGateway?.notifyReservationUpdated(res.branchId, outcome.updatedRes);
+      this.notificationsService.onReservationAutoCompleted(outcome.updatedRes).catch((err) => {
         this.logger.warn(
-          `Failed to auto-expire reservation ${res.reservationCode}: ${err instanceof Error ? err.message : String(err)}`,
+          `[Notification] Gửi thông báo tự động kết thúc bữa ăn thất bại (${res.reservationCode}): ${err instanceof Error ? err.message : String(err)}`,
         );
+      });
+    } catch (err) {
+      this.logger.warn(
+        `Failed to auto-expire reservation ${res.reservationCode}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private async closeOpenInvoicesForExpiredReservation(
+    tx: Prisma.TransactionClient,
+    reservationId: string,
+  ) {
+    const openInvoices = await tx.invoice.findMany({
+      where: {
+        reservationId,
+        status: { in: [InvoiceStatus.OPEN, InvoiceStatus.PAYMENT_PENDING] },
+      },
+      include: { batches: { select: { id: true } } },
+    });
+
+    const closedInvoices: Array<{
+      id: string;
+      branchId: string;
+      tableId: string;
+      invoiceCode: string;
+      finalAmount: number;
+    }> = [];
+    const closedAt = new Date();
+
+    for (const inv of openInvoices) {
+      const nextInvoiceStatus =
+        inv.batches.length > 0 ? InvoiceStatus.PAID : InvoiceStatus.CANCELLED;
+      const invClaim = await tx.invoice.updateMany({
+        where: {
+          id: inv.id,
+          status: { in: [InvoiceStatus.OPEN, InvoiceStatus.PAYMENT_PENDING] },
+        },
+        data: {
+          status: nextInvoiceStatus,
+          ...(nextInvoiceStatus === InvoiceStatus.PAID && !inv.paymentMethod
+            ? { paymentMethod: 'CASH' }
+            : {}),
+          closedAt,
+        },
+      });
+      if (invClaim.count > 0) {
+        closedInvoices.push({
+          id: inv.id,
+          branchId: inv.branchId,
+          tableId: inv.tableId,
+          invoiceCode: inv.invoiceCode,
+          finalAmount: Number(inv.finalAmount),
+        });
       }
     }
+
+    return closedInvoices;
   }
 
   async bulkCleanTables(

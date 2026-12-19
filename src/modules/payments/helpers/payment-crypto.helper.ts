@@ -94,7 +94,7 @@ export function normalizeClientIp(rawIp: string | undefined): string {
     return '127.0.0.1';
   }
   const firstIp = rawIp.split(',')[0].trim();
-  if (firstIp === '::1' || firstIp === '::ffff:127.0.0.1') {
+  if (firstIp === '::1') {
     return '127.0.0.1';
   }
   if (firstIp.startsWith('::ffff:')) {

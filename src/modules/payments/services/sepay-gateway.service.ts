@@ -1,5 +1,6 @@
 import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { trimTrailingSlashes } from 'src/core/common/helpers/url.helper';
 import { hmacSha256Base64, timingSafeEqualString } from '../helpers/payment-crypto.helper';
 
 export interface SepayCreatePaymentInput {
@@ -72,7 +73,7 @@ export class SepayGatewayService {
     const appPublicUrl = this.configService.getOrThrow<string>('app.appPublicUrl');
 
     const amount = Math.round(input.amount);
-    const baseResultUrl = `${appPublicUrl.replace(/\/+$/, '')}/payment/result?provider=SEPAY&order_invoice_number=${input.transactionCode}`;
+    const baseResultUrl = `${trimTrailingSlashes(appPublicUrl)}/payment/result?provider=SEPAY&order_invoice_number=${input.transactionCode}`;
     const successUrl = `${baseResultUrl}&sepayStatus=success`;
     const errorUrl = `${baseResultUrl}&sepayStatus=error`;
     const cancelUrl = `${baseResultUrl}&sepayStatus=cancel`;
@@ -111,7 +112,7 @@ export class SepayGatewayService {
     const bodyParams = new URLSearchParams();
     for (const field of allowedFields) {
       const val = fields[field];
-      if (val !== undefined && val !== '' && val !== '0' && val !== '0.00') {
+      if (val && val !== '0' && val !== '0.00') {
         signedParts.push(`${field}=${val}`);
         bodyParams.append(field, val);
       }
@@ -159,14 +160,16 @@ export class SepayGatewayService {
   verifyIpn(headers: Record<string, string | string[] | undefined>, payload: SepayIpnPayload): VerifiedSepayIpn {
     const configuredSecret = this.configService.getOrThrow<string>('payment.sepay.secretKey');
 
-    const receivedSecret =
-      typeof headers['x-secret-key'] === 'string'
-        ? headers['x-secret-key']
-        : Array.isArray(headers['x-secret-key'])
-          ? headers['x-secret-key'][0]
-          : typeof headers['X-Secret-Key'] === 'string'
-            ? headers['X-Secret-Key']
-            : '';
+    const lowerSecret = headers['x-secret-key'];
+    const upperSecret = headers['X-Secret-Key'];
+    let receivedSecret = '';
+    if (typeof lowerSecret === 'string') {
+      receivedSecret = lowerSecret;
+    } else if (Array.isArray(lowerSecret)) {
+      receivedSecret = lowerSecret[0];
+    } else if (typeof upperSecret === 'string') {
+      receivedSecret = upperSecret;
+    }
 
     const isValidSecret = timingSafeEqualString(configuredSecret, receivedSecret);
 
@@ -199,7 +202,7 @@ export class SepayGatewayService {
   async fetchOrderStatus(transactionCode: string): Promise<SepayOrderDetailResult | null> {
     const merchantId = this.configService.getOrThrow<string>('payment.sepay.merchantId');
     const secretKey = this.configService.getOrThrow<string>('payment.sepay.secretKey');
-    const apiUrl = this.configService.getOrThrow<string>('payment.sepay.apiUrl').replace(/\/+$/, '');
+    const apiUrl = trimTrailingSlashes(this.configService.getOrThrow<string>('payment.sepay.apiUrl'));
     const basicAuth = Buffer.from(`${merchantId}:${secretKey}`).toString('base64');
 
     try {

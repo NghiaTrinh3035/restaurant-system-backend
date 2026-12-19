@@ -8,6 +8,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { ChildProcess, execFileSync, spawn } from 'child_process';
 import { existsSync } from 'fs';
+import { join } from 'path';
 
 const NGROK_INSPECTOR_API = 'http://127.0.0.1:4040/api/tunnels';
 
@@ -104,24 +105,27 @@ export class NgrokTunnelService
     const args = cleaned.slice(1);
 
     if (process.platform === 'win32' && rawExe.toLowerCase() === 'ngrok') {
-      try {
-        const whereOutput = execFileSync('where', ['ngrok'], {
-          encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'ignore'],
-          windowsHide: true,
-        });
-        const candidates = whereOutput
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .filter(Boolean);
-        const exeCandidate = candidates.find(
-          (line) => line.toLowerCase().endsWith('.exe') && existsSync(line),
-        );
-        if (exeCandidate) {
-          return { executable: exeCandidate, args, useShell: false };
+      const whereBin = this.resolveWindowsSystemBinary('where.exe');
+      if (whereBin) {
+        try {
+          const whereOutput = execFileSync(whereBin, ['ngrok'], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            windowsHide: true,
+          });
+          const candidates = whereOutput
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+          const exeCandidate = candidates.find(
+            (line) => line.toLowerCase().endsWith('.exe') && existsSync(line),
+          );
+          if (exeCandidate) {
+            return { executable: exeCandidate, args, useShell: false };
+          }
+        } catch {
+          // Giữ nguyên fallback shell nếu không tìm được file .exe qua where
         }
-      } catch {
-        // Giữ nguyên fallback shell nếu không tìm được file .exe qua where
       }
     }
 
@@ -171,10 +175,15 @@ export class NgrokTunnelService
 
     try {
       if (process.platform === 'win32') {
-        // Trên Windows cần diệt cả cây tiến trình để tránh ngrok.exe chạy mồ côi khi dùng shell
-        execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], {
-          stdio: 'ignore',
-        });
+        const taskkillBin = this.resolveWindowsSystemBinary('taskkill.exe');
+        if (taskkillBin) {
+          // Trên Windows cần diệt cả cây tiến trình để tránh ngrok.exe chạy mồ côi khi dùng shell
+          execFileSync(taskkillBin, ['/pid', String(pid), '/T', '/F'], {
+            stdio: 'ignore',
+          });
+        } else {
+          child.kill();
+        }
       } else {
         child.kill('SIGTERM');
       }
@@ -182,5 +191,14 @@ export class NgrokTunnelService
     } catch {
       // Bỏ qua nếu tiến trình ngrok đã thoát trước đó
     }
+  }
+
+  private resolveWindowsSystemBinary(binaryName: string): string | null {
+    const systemRoot = process.env.SystemRoot;
+    if (!systemRoot) {
+      return null;
+    }
+    const fullPath = join(systemRoot, 'System32', binaryName);
+    return existsSync(fullPath) ? fullPath : null;
   }
 }

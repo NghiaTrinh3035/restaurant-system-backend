@@ -74,6 +74,66 @@ export class ReviewsService {
     await invalidateCacheByPrefix(this.redis, CACHE_PREFIX.REVIEWS);
   }
 
+  private async resolveReservationReviewBranch(
+    reservationId: string,
+    userId: string,
+  ): Promise<string> {
+    const reservation = await this.prisma.reservation.findUnique({
+      where: { id: reservationId },
+      select: { id: true, userId: true, branchId: true, status: true },
+    });
+
+    if (!reservation) {
+      throw new NotFoundException('Không tìm thấy đơn đặt bàn tương ứng.');
+    }
+    if (reservation.userId !== userId) {
+      throw new ForbiddenException('Bạn không có quyền đánh giá đơn đặt bàn của người khác.');
+    }
+    if (reservation.status !== ReservationStatus.COMPLETED) {
+      throw new BadRequestException('Chỉ có thể gửi đánh giá sau khi lượt đặt bàn đã hoàn tất.');
+    }
+
+    const existing = await this.prisma.review.findUnique({
+      where: { reservationId: reservation.id },
+      select: { id: true },
+    });
+    if (existing) {
+      throw new ConflictException('Đơn đặt bàn này đã được đánh giá trước đó.');
+    }
+
+    return reservation.branchId;
+  }
+
+  private async resolvePickupOrderReviewBranch(
+    pickupOrderId: string,
+    userId: string,
+  ): Promise<string> {
+    const pickupOrder = await this.prisma.pickupOrder.findUnique({
+      where: { id: pickupOrderId },
+      select: { id: true, userId: true, branchId: true, status: true },
+    });
+
+    if (!pickupOrder) {
+      throw new NotFoundException('Không tìm thấy đơn đặt món mang về tương ứng.');
+    }
+    if (pickupOrder.userId !== userId) {
+      throw new ForbiddenException('Bạn không có quyền đánh giá đơn mang về của người khác.');
+    }
+    if (pickupOrder.status !== PickupOrderStatus.COMPLETED) {
+      throw new BadRequestException('Chỉ có thể gửi đánh giá sau khi đơn mang về đã hoàn tất.');
+    }
+
+    const existing = await this.prisma.review.findUnique({
+      where: { pickupOrderId: pickupOrder.id },
+      select: { id: true },
+    });
+    if (existing) {
+      throw new ConflictException('Đơn mang về này đã được đánh giá trước đó.');
+    }
+
+    return pickupOrder.branchId;
+  }
+
   async createReview(user: ICurrentUser, dto: CreateReviewDto) {
     const hasReservation = Boolean(dto.reservationId);
     const hasPickupOrder = Boolean(dto.pickupOrderId);
@@ -84,59 +144,9 @@ export class ReviewsService {
       );
     }
 
-    let branchId: string;
-
-    if (dto.reservationId) {
-      const reservation = await this.prisma.reservation.findUnique({
-        where: { id: dto.reservationId },
-        select: { id: true, userId: true, branchId: true, status: true },
-      });
-
-      if (!reservation) {
-        throw new NotFoundException('Không tìm thấy đơn đặt bàn tương ứng.');
-      }
-      if (reservation.userId !== user.id) {
-        throw new ForbiddenException('Bạn không có quyền đánh giá đơn đặt bàn của người khác.');
-      }
-      if (reservation.status !== ReservationStatus.COMPLETED) {
-        throw new BadRequestException('Chỉ có thể gửi đánh giá sau khi lượt đặt bàn đã hoàn tất.');
-      }
-
-      const existing = await this.prisma.review.findUnique({
-        where: { reservationId: reservation.id },
-        select: { id: true },
-      });
-      if (existing) {
-        throw new ConflictException('Đơn đặt bàn này đã được đánh giá trước đó.');
-      }
-
-      branchId = reservation.branchId;
-    } else {
-      const pickupOrder = await this.prisma.pickupOrder.findUnique({
-        where: { id: dto.pickupOrderId! },
-        select: { id: true, userId: true, branchId: true, status: true },
-      });
-
-      if (!pickupOrder) {
-        throw new NotFoundException('Không tìm thấy đơn đặt món mang về tương ứng.');
-      }
-      if (pickupOrder.userId !== user.id) {
-        throw new ForbiddenException('Bạn không có quyền đánh giá đơn mang về của người khác.');
-      }
-      if (pickupOrder.status !== PickupOrderStatus.COMPLETED) {
-        throw new BadRequestException('Chỉ có thể gửi đánh giá sau khi đơn mang về đã hoàn tất.');
-      }
-
-      const existing = await this.prisma.review.findUnique({
-        where: { pickupOrderId: pickupOrder.id },
-        select: { id: true },
-      });
-      if (existing) {
-        throw new ConflictException('Đơn mang về này đã được đánh giá trước đó.');
-      }
-
-      branchId = pickupOrder.branchId;
-    }
+    const branchId = dto.reservationId
+      ? await this.resolveReservationReviewBranch(dto.reservationId, user.id)
+      : await this.resolvePickupOrderReviewBranch(dto.pickupOrderId!, user.id);
 
     const overallRating = this.round1(
       (dto.foodRating + dto.ambianceRating + dto.serviceRating) / 3,

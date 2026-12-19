@@ -728,12 +728,13 @@ export function buildCustomerPaymentRefundedNotification(params: {
 }): BuiltNotificationPayload {
   const { link, targetLabel } = buildPaymentTargetMeta(params.targetType, params.targetCode);
 
+  const reasonSuffix = params.reason ? ` (${params.reason})` : '';
   return {
     branchId: params.branchId || null,
     type: NotificationType.PAYMENT_REFUNDED,
     category: 'PAYMENT',
     title: `Đã ghi nhận hoàn tiền ${formatCurrency(params.amount)}`,
-    body: `Giao dịch thanh toán cho ${targetLabel} ${params.targetCode || ''} đã được chuyển trạng thái hoàn tiền${params.reason ? ` (${params.reason})` : ''}.`,
+    body: `Giao dịch thanh toán cho ${targetLabel} ${params.targetCode || ''} đã được chuyển trạng thái hoàn tiền${reasonSuffix}.`,
     link,
     data: {
       amount: params.amount,
@@ -766,6 +767,14 @@ export function buildAuthDailyLoginNotification(params: {
   dateStr: string;
 }): BuiltNotificationPayload {
   const isStaffSide = params.role !== 'USER';
+  let link = '/menu';
+  if (params.role === 'STAFF') {
+    link = '/staff/reservations';
+  } else if (params.role === 'KITCHEN') {
+    link = '/kitchen';
+  } else if (params.role === 'ADMIN') {
+    link = '/admin';
+  }
   return {
     branchId: null,
     type: NotificationType.AUTH_DAILY_LOGIN,
@@ -776,14 +785,7 @@ export function buildAuthDailyLoginNotification(params: {
     body: isStaffSide
       ? `Bạn đã đăng nhập hệ thống ngày ${formatViDate(params.dateStr)}. Chuông cảnh báo thời gian thực đã sẵn sàng.`
       : `Chúc bạn một ngày tốt lành! Hãy khám phá thực đơn hôm nay hoặc đặt bàn trước để có chỗ ngồi ưng ý nhất.`,
-    link:
-      params.role === 'STAFF'
-        ? '/staff/reservations'
-        : params.role === 'KITCHEN'
-          ? '/kitchen'
-          : params.role === 'ADMIN'
-            ? '/admin'
-            : '/menu',
+    link,
     data: {
       date: params.dateStr,
       role: params.role,

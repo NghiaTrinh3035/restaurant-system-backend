@@ -127,7 +127,13 @@ export class MailService {
       const mailFrom = this.configService.get<string>('MAIL_FROM');
       let senderName = options.senderName;
       if (!senderName && mailFrom) {
-        senderName = mailFrom.replace(/<.*>/, '').replace(/"/g, '').trim();
+        const angleStart = mailFrom.indexOf('<');
+        const angleEnd = angleStart >= 0 ? mailFrom.indexOf('>', angleStart) : -1;
+        const withoutEmail =
+          angleStart >= 0 && angleEnd > angleStart
+            ? `${mailFrom.slice(0, angleStart)}${mailFrom.slice(angleEnd + 1)}`
+            : mailFrom;
+        senderName = withoutEmail.replace(/"/g, '').trim();
       }
 
       const payload = {
