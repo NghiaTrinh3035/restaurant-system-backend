@@ -1,4 +1,4 @@
-import { UnauthorizedException } from '@nestjs/common';
+import { NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { AuthProvider, Prisma, Role } from '@prisma/client';
 import * as crypto from 'crypto';
@@ -368,24 +368,29 @@ describe('AuthService', () => {
   });
 
   describe('forgotPassword & resetPassword', () => {
-    it('returns generic success without sending OTP when forgotPassword email does not exist', async () => {
+    it('returns the same generic message without sending OTP when email does not exist or account is inactive (#83)', async () => {
       mockPrisma.user.findUnique.mockResolvedValueOnce(null);
+      const missingRes = await service.forgotPassword({ email: 'unknown@foodhub.vn' });
 
-      const res = await service.forgotPassword({ email: 'unknown@foodhub.vn' });
+      mockPrisma.user.findUnique.mockResolvedValueOnce({ id: 'u-locked', isActive: false });
+      const lockedRes = await service.forgotPassword({ email: 'locked@foodhub.vn' });
 
-      expect(res.success).toBe(true);
-      expect(res.data).toBeNull();
+      expect(missingRes.success).toBe(true);
+      expect(missingRes.data).toBeNull();
+      expect(missingRes.message).toBe('Nếu email tồn tại, mã OTP đã được gửi.');
+      expect(lockedRes.message).toBe(missingRes.message);
       expect(mockOtpService.generateAndSaveOtp).not.toHaveBeenCalled();
       expect(mockMailService.sendOtpEmail).not.toHaveBeenCalled();
     });
 
-    it('generates and emails FORGOT_PASSWORD OTP when user exists', async () => {
+    it('generates and emails FORGOT_PASSWORD OTP with the same generic message when active user exists (#83)', async () => {
       mockPrisma.user.findUnique.mockResolvedValueOnce({ id: 'u1', isActive: true });
       mockOtpService.generateAndSaveOtp.mockResolvedValueOnce('987654');
 
       const res = await service.forgotPassword({ email: '  User@FoodHub.vn ' });
 
       expect(res.success).toBe(true);
+      expect(res.message).toBe('Nếu email tồn tại, mã OTP đã được gửi.');
       expect(mockOtpService.generateAndSaveOtp).toHaveBeenCalledWith(
         'user@foodhub.vn',
         OtpType.FORGOT_PASSWORD,
@@ -412,6 +417,7 @@ describe('AuthService', () => {
       mockOtpService.verifyOtp.mockResolvedValueOnce(true);
       mockPasswordService.hashPassword.mockResolvedValueOnce('new-bcrypt-hash');
       const txMock = createTxMock();
+      txMock.user.findUnique.mockResolvedValueOnce({ id: 'u1', isActive: true });
       txMock.user.update.mockResolvedValueOnce({ id: 'u1' });
       txMock.refreshToken.updateMany.mockResolvedValueOnce({ count: 2 });
       mockPrisma.$transaction.mockImplementationOnce(
@@ -426,8 +432,12 @@ describe('AuthService', () => {
       });
 
       expect(res.success).toBe(true);
-      expect(txMock.user.update).toHaveBeenCalledWith({
+      expect(txMock.user.findUnique).toHaveBeenCalledWith({
         where: { email: 'user@foodhub.vn' },
+        select: { id: true, isActive: true },
+      });
+      expect(txMock.user.update).toHaveBeenCalledWith({
+        where: { id: 'u1' },
         data: { passwordHash: 'new-bcrypt-hash' },
         select: { id: true },
       });
@@ -439,17 +449,13 @@ describe('AuthService', () => {
       expect(mockNotificationsService.onPasswordChanged).toHaveBeenCalledWith('u1');
     });
 
-    it('propagates database error when resetPassword target user no longer exists', async () => {
+    it('throws NotFoundException when resetPassword target user no longer exists and UnauthorizedException when locked (#83)', async () => {
       mockOtpService.verifyOtp.mockResolvedValueOnce(true);
       mockPasswordService.hashPassword.mockResolvedValueOnce('new-bcrypt-hash');
-      const notFoundError = new Prisma.PrismaClientKnownRequestError('Record not found', {
-        code: 'P2025',
-        clientVersion: '6.19.3',
-      });
-      const txMock = createTxMock();
-      txMock.user.update.mockRejectedValueOnce(notFoundError);
+      const txMissing = createTxMock();
+      txMissing.user.findUnique.mockResolvedValueOnce(null);
       mockPrisma.$transaction.mockImplementationOnce(
-        async (cb: (tx: MockTransactionClient) => Promise<unknown>) => cb(txMock),
+        async (cb: (tx: MockTransactionClient) => Promise<unknown>) => cb(txMissing),
       );
 
       await expect(
@@ -458,7 +464,24 @@ describe('AuthService', () => {
           otp: '123456',
           newPassword: 'NewPassword1!',
         }),
-      ).rejects.toThrow(notFoundError);
+      ).rejects.toThrow(NotFoundException);
+
+      mockOtpService.verifyOtp.mockResolvedValueOnce(true);
+      mockPasswordService.hashPassword.mockResolvedValueOnce('new-bcrypt-hash');
+      const txLocked = createTxMock();
+      txLocked.user.findUnique.mockResolvedValueOnce({ id: 'u-locked', isActive: false });
+      mockPrisma.$transaction.mockImplementationOnce(
+        async (cb: (tx: MockTransactionClient) => Promise<unknown>) => cb(txLocked),
+      );
+
+      await expect(
+        service.resetPassword({
+          email: 'locked@foodhub.vn',
+          otp: '123456',
+          newPassword: 'NewPassword1!',
+        }),
+      ).rejects.toThrow(UnauthorizedException);
+      expect(txLocked.user.update).not.toHaveBeenCalled();
       expect(mockJwtService.revokeUserAccessTokensFromNow).not.toHaveBeenCalled();
     });
   });
