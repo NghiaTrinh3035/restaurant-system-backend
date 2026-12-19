@@ -1,4 +1,4 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
 import ms, { StringValue } from 'ms';
@@ -246,16 +246,17 @@ export class AuthService {
   async forgotPassword(dto: ForgotPasswordDto): Promise<ApiResponseDto<null>> {
     const email = dto.email.trim().toLowerCase();
     const user = await this.prisma.user.findUnique({ where: { email } });
-    if (!user) {
-      // Trả về success kể cả khi không có email để bảo mật thông tin
-      return new ApiResponseDto(true, 'Nếu email tồn tại, mã OTP đã được gửi.', null);
+    // Giữ cùng một thông báo cho mọi trạng thái tài khoản để tránh dò email
+    const genericMessage = 'Nếu email tồn tại, mã OTP đã được gửi.';
+    if (!user || !user.isActive) {
+      return new ApiResponseDto(true, genericMessage, null);
     }
 
     const otp = await this.otpService.generateAndSaveOtp(email, OtpType.FORGOT_PASSWORD);
 
     await this.mailService.sendOtpEmail(email, otp);
 
-    return new ApiResponseDto(true, 'Mã xác nhận đặt lại mật khẩu đã được gửi đến email của bạn.', null);
+    return new ApiResponseDto(true, genericMessage, null);
   }
 
   /**
@@ -271,8 +272,19 @@ export class AuthService {
     const hashedPassword = await this.passwordService.hashPassword(dto.newPassword);
 
     const updatedUser = await this.prisma.$transaction(async (tx) => {
-      const user = await tx.user.update({
+      const existingUser = await tx.user.findUnique({
         where: { email },
+        select: { id: true, isActive: true },
+      });
+      if (!existingUser) {
+        throw new NotFoundException('Không tìm thấy tài khoản.');
+      }
+      if (!existingUser.isActive) {
+        throw new UnauthorizedException('Tài khoản của bạn đã bị khóa hoặc ngừng hoạt động.');
+      }
+
+      const user = await tx.user.update({
+        where: { id: existingUser.id },
         data: { passwordHash: hashedPassword },
         select: { id: true },
       });
