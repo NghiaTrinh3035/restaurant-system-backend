@@ -10,11 +10,11 @@ COPY prisma ./prisma/
 # Cài đặt tất cả dependencies (bao gồm cả devDependencies để build)
 RUN npm ci
 
+# Khởi tạo Prisma Client trước khi copy source code để giữ cache layer khi chỉ sửa TS
+RUN npx prisma generate
+
 # Copy toàn bộ source code
 COPY . .
-
-# Khởi tạo Prisma Client
-RUN npx prisma generate
 
 # Build ứng dụng NestJS
 RUN npm run build
