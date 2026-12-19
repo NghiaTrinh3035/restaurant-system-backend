@@ -1,0 +1,177 @@
+name: Load Test (k6)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  load-test:
+    name: k6 Read & Reservation Load Test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: foodhub_test
+          POSTGRES_PASSWORD: foodhub_test_pass
+          POSTGRES_DB: foodhub_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U foodhub_test -d foodhub_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli -a foodhub_redis_test ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        command: --requirepass foodhub_redis_test
+    env:
+      NODE_ENV: test
+      PORT: '3001'
+      APP_PUBLIC_URL: http://localhost:3000
+      BACKEND_PUBLIC_URL: http://localhost:3001
+      CORS_ALLOWED_ORIGINS: http://localhost:3000
+      DATABASE_URL: postgresql://foodhub_test:foodhub_test_pass@localhost:5432/foodhub_test?schema=public
+      REDIS_HOST: localhost
+      REDIS_PORT: '6379'
+      REDIS_USER: default
+      REDIS_PASS: foodhub_redis_test
+      REDIS_TLS: 'false'
+      JWT_ACCESS_SECRET: test-only-access-placeholder
+      JWT_REFRESH_SECRET: test-only-refresh-placeholder
+      JWT_ACCESS_EXPIRES_IN: 15m
+      JWT_REFRESH_EXPIRES_IN: 7d
+      MAIL_HOST: localhost
+      MAIL_PORT: '1025'
+      MAIL_USER: test-mail-user
+      MAIL_PASS: test-mail-placeholder
+      MAIL_FROM: FoodHub Test <noreply@foodhub.local>
+      GOOGLE_CLIENT_ID: test-google-client-id
+      GOOGLE_CLIENT_SECRET: test-google-placeholder
+      GOOGLE_CALLBACK_URL: http://localhost:3001/api/auth/google/callback
+      CLOUDINARY_CLOUD_NAME: test-cloud-name
+      CLOUDINARY_API_KEY: test-cloud-key
+      CLOUDINARY_API_SECRET: test-cloud-placeholder
+      CLOUDINARY_FOLDER: foodhub-test
+      PAYMENT_CALLBACK_BASE_URL: http://localhost:3001
+      MOMO_PARTNER_CODE: TEST_MOMO_PARTNER
+      MOMO_ACCESS_KEY: test-momo-access
+      MOMO_SECRET_KEY: test-momo-placeholder
+      MOMO_ENDPOINT: http://127.0.0.1:9999/momo
+      SEPAY_MERCHANT_ID: TEST_SEPAY_MERCHANT
+      SEPAY_SECRET_KEY: test-sepay-placeholder
+      SEPAY_CHECKOUT_URL: http://127.0.0.1:9999/sepay/checkout
+      SEPAY_API_URL: http://127.0.0.1:9999/sepay/api
+      BASE_URL: http://127.0.0.1:3001
+      LOAD_SEED_OUT: /tmp/load-seed.json
+      LOAD_SEED_PATH: /tmp/load-seed.json
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install k6
+        uses: grafana/setup-k6-action@v1
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client & push schema
+        run: |
+          npx prisma generate
+          npx prisma db push --skip-generate
+
+      - name: Build application
+        run: npm run build
+
+      - name: Seed load test data
+        run: npx ts-node --compiler-options '{"module":"commonjs"}' test/load/seed-load-data.ts
+
+      - name: Record runner hardware specs
+        run: |
+          mkdir -p test/load/results
+          {
+            echo "=== Date ==="
+            date -u
+            echo "=== CPUs ==="
+            nproc
+            lscpu | grep -i "Model name" || true
+            echo "=== Memory ==="
+            free -h
+            echo "=== Kernel ==="
+            uname -a
+            echo "=== Versions ==="
+            node -v
+            k6 version
+          } > test/load/results/machine-info.txt
+          cat test/load/results/machine-info.txt
+
+      - name: Start backend server
+        run: |
+          node dist/main > /tmp/backend.log 2>&1 &
+          echo $! > /tmp/backend.pid
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3001/api/health; then
+              echo
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::Backend failed to become healthy within 60s."
+          cat /tmp/backend.log
+          exit 1
+
+      - name: Run k6 read load test
+        id: k6_read
+        continue-on-error: true
+        run: k6 run test/load/read.js
+
+      - name: Run k6 reservation load test
+        id: k6_reservation
+        continue-on-error: true
+        run: k6 run test/load/reservation.js
+
+      - name: Stop backend server
+        if: always()
+        run: |
+          if [ -f /tmp/backend.pid ]; then
+            kill "$(cat /tmp/backend.pid)" || true
+          fi
+          if [ -f /tmp/backend.log ]; then
+            tail -n 50 /tmp/backend.log
+          fi
+
+      - name: Write load test summary
+        if: always()
+        run: |
+          {
+            echo "### k6 Load Test Results"
+            echo "- Read scenario outcome: \`${{ steps.k6_read.outcome }}\`"
+            echo "- Reservation scenario outcome: \`${{ steps.k6_reservation.outcome }}\`"
+            echo "- Artifacts: \`k6-load-test-results\` (machine-info.txt + JSON summaries)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload k6 load test results artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-load-test-results
+          path: test/load/results/
+          retention-days: 14
+
+      - name: Enforce threshold outcomes
+        if: steps.k6_read.outcome == 'failure' || steps.k6_reservation.outcome == 'failure'
+        run: |
+          echo "::error::One or more k6 load test thresholds failed. Check k6-load-test-results artifact."
+          exit 1

@@ -90,11 +90,11 @@ Sao chép tệp mẫu [`.env.example`](.env.example) thành `.env` và điền �
    npm ci
    npx prisma generate
    ```
-3. **Áp dụng các migration cơ sở dữ liệu:**
+3. **Đồng bộ schema cơ sở dữ liệu (môi trường phát triển):**
    ```bash
-   npx prisma migrate deploy
+   npx prisma db push
    ```
-   > **Lưu ý về dữ liệu mẫu (Seed):** Repository hiện chưa cấu hình script seed tự động trong `package.json`. Có thể khởi tạo tài khoản/dữ liệu ban đầu qua API đăng ký hoặc trực tiếp bằng `npx prisma studio`.
+   > **Lưu ý:** Thư mục `prisma/migrations` hiện đang trống nên môi trường dev và CI test dùng `npx prisma db push` để tạo schema trực tiếp từ `prisma/schema/`. Repository hiện chưa cấu hình script seed tự động trong `package.json`; có thể khởi tạo tài khoản/dữ liệu ban đầu qua API đăng ký hoặc trực tiếp bằng `npx prisma studio`.
 4. **Chạy server ở chế độ phát triển:**
    ```bash
    npm run start:dev
@@ -107,10 +107,23 @@ Sao chép tệp mẫu [`.env.example`](.env.example) thành `.env` và điền �
 | Kiểm tra phân tích tĩnh (`ESLint + eslint-plugin-sonarjs` mức `error`) | `npm run lint` |
 | Xuất báo cáo HTML phân tích tĩnh (`reports/eslint.html`) | `npm run lint:report` |
 | Kiểm tra trùng lặp mã nguồn (`jscpd`, ngưỡng ≤ 3%) | `npm run dup` |
-| Chạy unit & integration test | `npm test` |
-| Chạy test kèm báo cáo coverage | `npm run test:cov` |
+| Chạy unit test | `npm test` |
+| Chạy unit test kèm báo cáo coverage (`text-summary`, `lcov`, `json-summary`, `html`; ngưỡng tối thiểu 70% line cho 6 module cốt lõi) | `npm run test:cov` |
+| Chạy integration test với PostgreSQL 18 và Redis 7 thật (bắt buộc DB cục bộ tên kết thúc bằng `_test`) | `npm run test:int` |
 | Build kiểm tra TypeScript / NestJS | `npm run build` |
 | Kiểm tra lỗ hổng phụ thuộc production | `npm audit --omit=dev` |
+
+### Integration test & Load test (k6)
+
+- **Integration test (`test/integration/`):** Khởi động `AppModule` thật kết nối PostgreSQL 18 và Redis 7 cục bộ (chỉ stub các cổng ngoài như MoMo, SePay HTTP, Mail và Cloudinary). Script `test-env.guard.ts` sẽ từ chối chạy ngay lập tức nếu `DATABASE_URL` không trỏ về `localhost`/`127.0.0.1` hoặc tên database không kết thúc bằng `_test`.
+- **Load test (`test/load/`):** Chỉ chạy cục bộ hoặc qua workflow thủ công [`.github/workflows/load-test.yml`](.github/workflows/load-test.yml) — **tuyệt đối không chạy vào môi trường production** (cả `read.js` và `reservation.js` đều có kiểm tra chặn `BASE_URL` không phải `localhost`/`127.0.0.1`).
+  ```bash
+  mkdir -p test/load/results
+  npx prisma db push --skip-generate
+  npx ts-node --compiler-options '{"module":"commonjs"}' test/load/seed-load-data.ts
+  k6 run test/load/read.js
+  k6 run test/load/reservation.js
+  ```
 
 ## Tài liệu API & Endpoint giám sát
 
@@ -123,10 +136,11 @@ Sao chép tệp mẫu [`.env.example`](.env.example) thành `.env` và điền �
 Pipeline tại [`.github/workflows/backend-deploy.yml`](.github/workflows/backend-deploy.yml) tự động chạy khi mở Pull Request vào `dev`/`main` và triển khai khi push lên `main`:
 
 1. **Lint:** kiểm tra phân tích tĩnh bằng **`ESLint + eslint-plugin-sonarjs` (mức `error` tương ứng Blocker/Critical)** qua `npm run lint` và tỷ lệ trùng lặp mã nguồn bằng **`jscpd` (≤ 3%)** qua `npm run dup`; đồng thời xuất báo cáo HTML (`npm run lint:report`, `npx jscpd src --reporters html --output reports/jscpd`) và tải lên artifact `backend-static-analysis-report` (lưu trữ 14 ngày).
-2. **Test & Coverage:** chạy Jest kèm báo cáo `lcov` và tải artifact `backend-coverage-report` (lưu trữ 14 ngày).
-3. **Security & Secret Scan:** quét secret lịch sử Git bằng Gitleaks (`v8.21.2`, có cache binary) và kiểm tra `npm audit --omit=dev --audit-level=critical` (tải artifact `backend-npm-audit`, lưu trữ 14 ngày).
-4. **Build:** biên dịch ứng dụng NestJS sau khi các cổng chất lượng đạt yêu cầu.
-5. **Docker Build & Deploy (OCI A1):** build image `linux/arm64` qua QEMU/Buildx, đẩy lên GHCR, đồng bộ `docker-compose.yml` lên máy chủ OCI A1 qua SSH, kiểm tra container `healthy` và tự động rollback về image trước đó nếu bản mới không ổn định, sau cùng xác minh endpoint công khai qua Cloudflare Tunnel.
+2. **Test & Coverage:** chạy `npm run test:cov` (kiểm tra ngưỡng tối thiểu 70% line cho `auth`, `tables`, `reservations`, `payments`, `dine-in`, `kitchen`), xuất `lcov`, `json-summary`, `html` và tải artifact `backend-coverage-report` (lưu trữ 14 ngày).
+3. **Integration Test:** khởi chạy service `postgres:18-alpine` và `redis:7-alpine`, đẩy schema bằng `npx prisma db push --skip-generate` và chạy `npm run test:int` kiểm tra đồng thời giữ bàn Redis, đặt bàn giao dịch PostgreSQL, idempotency IPN, luồng thanh toán và phân quyền chéo chi nhánh.
+4. **Security & Secret Scan:** quét secret lịch sử Git bằng Gitleaks (`v8.21.2`, có cache binary) và kiểm tra `npm audit --omit=dev --audit-level=critical` (tải artifact `backend-npm-audit`, lưu trữ 14 ngày).
+5. **Build:** biên dịch ứng dụng NestJS sau khi toàn bộ các cổng chất lượng và integration test đạt yêu cầu.
+6. **Docker Build & Deploy (OCI A1):** build image `linux/arm64` qua QEMU/Buildx, đẩy lên GHCR, đồng bộ `docker-compose.yml` lên máy chủ OCI A1 qua SSH, kiểm tra container `healthy` và tự động rollback về image trước đó nếu bản mới không ổn định, sau cùng xác minh endpoint công khai qua Cloudflare Tunnel.
 
 ![Sơ đồ triển khai](docs/deployment.png)
 
