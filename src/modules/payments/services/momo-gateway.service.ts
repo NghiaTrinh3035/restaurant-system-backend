@@ -1,5 +1,6 @@
 import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { trimTrailingSlashes } from 'src/core/common/helpers/url.helper';
 import { hmacSha256Hex, timingSafeEqualHex } from '../helpers/payment-crypto.helper';
 
 export interface MomoCreatePaymentInput {
@@ -54,8 +55,8 @@ export class MomoGatewayService {
     const callbackBaseUrl = this.configService.getOrThrow<string>('payment.callbackBaseUrl');
     const appPublicUrl = this.configService.getOrThrow<string>('app.appPublicUrl');
 
-    const redirectUrl = `${appPublicUrl.replace(/\/+$/, '')}/payment/result?provider=MOMO`;
-    const ipnUrl = `${callbackBaseUrl.replace(/\/+$/, '')}/api/payments/momo/ipn`;
+    const redirectUrl = `${trimTrailingSlashes(appPublicUrl)}/payment/result?provider=MOMO`;
+    const ipnUrl = `${trimTrailingSlashes(callbackBaseUrl)}/api/payments/momo/ipn`;
     const requestType = 'payWithMethod';
     const extraData = '';
     const amount = Math.round(input.amount);

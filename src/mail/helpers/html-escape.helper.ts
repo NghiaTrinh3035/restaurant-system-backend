@@ -3,12 +3,14 @@
  */
 export function escapeHtml(value: unknown): string {
   if (value === null || value === undefined) return '';
-  const text =
-    typeof value === 'string'
-      ? value
-      : typeof value === 'number' || typeof value === 'boolean'
-        ? String(value)
-        : JSON.stringify(value);
+  let text: string;
+  if (typeof value === 'string') {
+    text = value;
+  } else if (typeof value === 'number' || typeof value === 'boolean') {
+    text = String(value);
+  } else {
+    text = JSON.stringify(value);
+  }
   return text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')

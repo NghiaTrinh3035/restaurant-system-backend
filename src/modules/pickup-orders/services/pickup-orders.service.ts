@@ -39,6 +39,32 @@ import {
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+const PICKUP_PAYMENT_SUMMARY_INCLUDE = {
+  select: {
+    id: true,
+    transactionCode: true,
+    provider: true,
+    status: true,
+    amount: true,
+    paidAt: true,
+    refundedAt: true,
+    refundReason: true,
+  },
+  orderBy: { createdAt: 'desc' as const },
+} satisfies Prisma.PickupOrder$paymentsArgs;
+
+const PICKUP_LIST_INCLUDE = {
+  branch: { select: { id: true, name: true, phone: true, streetAddress: true } },
+  items: { include: { menuItem: true } },
+  payments: PICKUP_PAYMENT_SUMMARY_INCLUDE,
+} satisfies Prisma.PickupOrderInclude;
+
+const PICKUP_DETAIL_INCLUDE = {
+  branch: true,
+  items: { include: { menuItem: true } },
+  payments: PICKUP_PAYMENT_SUMMARY_INCLUDE,
+} satisfies Prisma.PickupOrderInclude;
+
 const VALID_PICKUP_TRANSITIONS: Record<PickupOrderStatus, PickupOrderStatus[]> = {
   [PickupOrderStatus.PENDING]: [
     PickupOrderStatus.CONFIRMED,
@@ -84,12 +110,12 @@ export class PickupOrdersService {
     customerPhone?: string | null;
     customerName?: string | null;
   }): string {
-    const dateStr =
-      order.pickupDate instanceof Date
-        ? order.pickupDate.toISOString().split('T')[0]
-        : order.pickupDate
-          ? String(order.pickupDate).split('T')[0]
-          : '';
+    let dateStr = '';
+    if (order.pickupDate instanceof Date) {
+      dateStr = order.pickupDate.toISOString().split('T')[0];
+    } else if (order.pickupDate) {
+      dateStr = String(order.pickupDate).split('T')[0];
+    }
 
     return JSON.stringify({
       type: 'PICKUP',
@@ -121,21 +147,64 @@ export class PickupOrdersService {
     return { OR: orConditions };
   }
 
-  async createPickupOrder(
-    dto: CreatePickupOrderDto,
-    user?: ICurrentUser,
-    rawClientIp?: string,
+  private async findPaginatedPickupOrders(
+    where: Prisma.PickupOrderWhereInput,
+    page: number,
+    limit: number,
   ) {
-    const branch = await this.prisma.restaurantBranch.findUnique({
-      where: { id: dto.branchId },
-      include: { operatingHours: true },
+    const skip = (page - 1) * limit;
+    const [items, totalItems] = await Promise.all([
+      this.prisma.pickupOrder.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: [{ pickupDate: 'desc' }, { pickupTime: 'desc' }],
+        include: PICKUP_LIST_INCLUDE,
+      }),
+      this.prisma.pickupOrder.count({ where }),
+    ]);
+
+    return { items, totalItems };
+  }
+
+  private async expirePendingAndRefundPayments(
+    tx: Prisma.TransactionClient,
+    pickupOrderId: string,
+    refundReason: string,
+  ): Promise<void> {
+    await tx.paymentTransaction.updateMany({
+      where: { pickupOrderId, status: PaymentStatus.PENDING },
+      data: { status: PaymentStatus.EXPIRED },
     });
+    await this.paymentsService.markRefunded({ pickupOrderId }, refundReason, tx);
+  }
 
-    if (!branch || branch.status !== 'ACTIVE') {
-      throw new BadRequestException('Chi nhánh không tồn tại hoặc đang tạm ngưng hoạt động.');
-    }
+  private buildPickupEmailBaseInfo(order: {
+    customerName: string;
+    orderCode: string;
+    pickupTime: string;
+    branch?: { name: string; streetAddress?: string | null; address?: string | null; phone?: string | null } | null;
+  }) {
+    return {
+      customerName: order.customerName,
+      orderCode: order.orderCode,
+      branchName: order.branch?.name || 'FoodHub Restaurant',
+      branchAddress: order.branch?.streetAddress || order.branch?.address || null,
+      branchPhone: order.branch?.phone || null,
+      pickupTime: order.pickupTime,
+    };
+  }
 
-    const orderDate = toDateOnly(dto.pickupDate);
+  private validatePickupSchedule(
+    branch: {
+      openingTime: string | null;
+      closingTime: string | null;
+      operatingHours: Array<{ dayOfWeek: number; isOpen: boolean; openTime: string; closeTime: string }>;
+    },
+    pickupDate: string,
+    pickupTime: string,
+  ): Date {
+    const orderDate = toDateOnly(pickupDate);
     const now = getLocalNow();
     const today = toDateOnly(now.date);
 
@@ -143,8 +212,7 @@ export class PickupOrdersService {
       throw new BadRequestException('Không thể đặt món mang về cho ngày trong quá khứ.');
     }
 
-    // Kiểm tra giờ hoạt động của chi nhánh
-    const dayOfWeek = new Date(dto.pickupDate).getUTCDay();
+    const dayOfWeek = new Date(pickupDate).getUTCDay();
     const opHour = branch.operatingHours.find((h) => h.dayOfWeek === dayOfWeek);
     const isOpen = opHour ? opHour.isOpen : true;
     const openTime = opHour ? opHour.openTime : branch.openingTime || '08:00';
@@ -154,30 +222,36 @@ export class PickupOrdersService {
       throw new BadRequestException('Chi nhánh không mở cửa phục vụ vào ngày đã chọn.');
     }
 
-    const reqMins = timeStringToMinutes(dto.pickupTime);
+    const reqMins = timeStringToMinutes(pickupTime);
     const openMins = timeStringToMinutes(openTime);
     const closeMins = timeStringToMinutes(closeTime);
 
     if (reqMins < openMins || reqMins > closeMins) {
       throw new BadRequestException(
-        `Giờ hẹn lấy (${dto.pickupTime}) nằm ngoài giờ mở cửa của chi nhánh (${openTime} - ${closeTime}).`,
+        `Giờ hẹn lấy (${pickupTime}) nằm ngoài giờ mở cửa của chi nhánh (${openTime} - ${closeTime}).`,
       );
     }
 
-    // Nếu đặt trong ngày hôm nay: phải đặt trước giờ lấy tối thiểu 20 phút
-    if (orderDate.getTime() === today.getTime()) {
-      if (reqMins < now.minutes + MIN_PICKUP_LEAD_TIME_MINUTES) {
-        throw new BadRequestException(
-          `Vui lòng đặt trước ít nhất ${MIN_PICKUP_LEAD_TIME_MINUTES} phút so với giờ hẹn ghé lấy món.`,
-        );
-      }
+    if (
+      orderDate.getTime() === today.getTime() &&
+      reqMins < now.minutes + MIN_PICKUP_LEAD_TIME_MINUTES
+    ) {
+      throw new BadRequestException(
+        `Vui lòng đặt trước ít nhất ${MIN_PICKUP_LEAD_TIME_MINUTES} phút so với giờ hẹn ghé lấy món.`,
+      );
     }
 
-    // Kiểm tra món ăn và tính giá theo chi nhánh
-    const itemIds = dto.items.map((i) => i.menuItemId);
+    return orderDate;
+  }
+
+  private async resolvePickupOrderLines(
+    branchId: string,
+    items: CreatePickupOrderDto['items'],
+  ) {
+    const itemIds = items.map((i) => i.menuItemId);
     const branchMenuItems = await this.prisma.branchMenuItem.findMany({
       where: {
-        branchId: dto.branchId,
+        branchId,
         menuItemId: { in: itemIds },
         isActive: true,
         isAvailable: true,
@@ -188,14 +262,21 @@ export class PickupOrdersService {
 
     const priceMap = new Map<string, { unitPrice: number; name: string }>();
     for (const bmi of branchMenuItems) {
-      const price = bmi.priceOverride !== null ? Number(bmi.priceOverride) : Number(bmi.menuItem.price);
+      const price =
+        bmi.priceOverride !== null ? Number(bmi.priceOverride) : Number(bmi.menuItem.price);
       priceMap.set(bmi.menuItemId, { unitPrice: price, name: bmi.menuItem.name });
     }
 
     let totalAmount = 0;
-    const orderLines: { menuItemId: string; quantity: number; unitPrice: number; subtotal: number; note?: string }[] = [];
+    const orderLines: {
+      menuItemId: string;
+      quantity: number;
+      unitPrice: number;
+      subtotal: number;
+      note?: string;
+    }[] = [];
 
-    for (const item of dto.items) {
+    for (const item of items) {
       const itemInfo = priceMap.get(item.menuItemId);
       if (!itemInfo) {
         throw new BadRequestException(
@@ -212,6 +293,80 @@ export class PickupOrdersService {
         note: item.note,
       });
     }
+
+    return { totalAmount, orderLines };
+  }
+
+  private async sendPickupOrderConfirmationEmail(
+    createdOrder: {
+      userId: string | null;
+      customerEmail: string | null;
+      customerName: string;
+      orderCode: string;
+      pickupDate: Date | string;
+      pickupTime: string;
+      totalAmount: unknown;
+      specialNotes: string | null;
+      branch?: { name: string; streetAddress?: string | null; address?: string | null; phone?: string | null } | null;
+      items?: Array<{
+        menuItem?: { name: string } | null;
+        quantity: number;
+        unitPrice: unknown;
+        subtotal: unknown;
+        note: string | null;
+      }>;
+    },
+    user?: ICurrentUser,
+  ): Promise<void> {
+    const recipientEmail = createdOrder.customerEmail || user?.email;
+    if (!recipientEmail) return;
+
+    const emailAllowed = await this.notificationsService.isEmailCategoryEnabled(
+      createdOrder.userId,
+      'pickup',
+    );
+    if (!emailAllowed) return;
+
+    const dateStr =
+      createdOrder.pickupDate instanceof Date
+        ? createdOrder.pickupDate.toISOString().slice(0, 10)
+        : String(createdOrder.pickupDate).slice(0, 10);
+
+    this.mailService
+      .sendPickupOrderInvoiceEmail(recipientEmail, {
+        ...this.buildPickupEmailBaseInfo(createdOrder),
+        pickupDate: dateStr,
+        items: (createdOrder.items || []).map((i) => ({
+          name: i.menuItem?.name || 'Món ăn',
+          quantity: i.quantity,
+          unitPrice: Number(i.unitPrice),
+          subtotal: Number(i.subtotal),
+          note: i.note,
+        })),
+        totalAmount: Number(createdOrder.totalAmount),
+        specialNotes: createdOrder.specialNotes,
+      })
+      .catch((err) => {
+        this.logger.error(`[Mail] Gửi hóa đơn đơn mang về thất bại cho ${recipientEmail}:`, err);
+      });
+  }
+
+  async createPickupOrder(
+    dto: CreatePickupOrderDto,
+    user?: ICurrentUser,
+    rawClientIp?: string,
+  ) {
+    const branch = await this.prisma.restaurantBranch.findUnique({
+      where: { id: dto.branchId },
+      include: { operatingHours: true },
+    });
+
+    if (!branch || branch.status !== 'ACTIVE') {
+      throw new BadRequestException('Chi nhánh không tồn tại hoặc đang tạm ngưng hoạt động.');
+    }
+
+    const orderDate = this.validatePickupSchedule(branch, dto.pickupDate, dto.pickupTime);
+    const { totalAmount, orderLines } = await this.resolvePickupOrderLines(dto.branchId, dto.items);
 
     const orderCode = generatePickupCode(dto.pickupDate);
     const phone = dto.customerPhone.trim();
@@ -274,44 +429,7 @@ export class PickupOrdersService {
       }
     }
 
-    // 1. Gửi email hóa đơn & xác nhận đơn mang về cho khách sau khi khởi tạo đơn/giao dịch hợp lệ
-    const recipientEmail = createdOrder.customerEmail || user?.email;
-    if (recipientEmail) {
-      const emailAllowed = await this.notificationsService.isEmailCategoryEnabled(
-        createdOrder.userId,
-        'pickup',
-      );
-      if (emailAllowed) {
-        const dateStr =
-          createdOrder.pickupDate instanceof Date
-            ? createdOrder.pickupDate.toISOString().slice(0, 10)
-            : String(createdOrder.pickupDate).slice(0, 10);
-
-        this.mailService
-          .sendPickupOrderInvoiceEmail(recipientEmail, {
-            customerName: createdOrder.customerName,
-            orderCode: createdOrder.orderCode,
-            branchName: createdOrder.branch?.name || 'FoodHub Restaurant',
-            branchAddress:
-              createdOrder.branch?.streetAddress || createdOrder.branch?.address || null,
-            branchPhone: createdOrder.branch?.phone || null,
-            pickupDate: dateStr,
-            pickupTime: createdOrder.pickupTime,
-            items: (createdOrder.items || []).map((i) => ({
-              name: i.menuItem?.name || 'Món ăn',
-              quantity: i.quantity,
-              unitPrice: Number(i.unitPrice),
-              subtotal: Number(i.subtotal),
-              note: i.note,
-            })),
-            totalAmount: Number(createdOrder.totalAmount),
-            specialNotes: createdOrder.specialNotes,
-          })
-          .catch((err) => {
-            this.logger.error(`[Mail] Gửi hóa đơn đơn mang về thất bại cho ${recipientEmail}:`, err);
-          });
-      }
-    }
+    await this.sendPickupOrderConfirmationEmail(createdOrder, user);
 
     // 2. Phát sóng WebSocket thông báo cho chi nhánh, quản trị viên và khách hàng có đơn mang về mới
     try {
@@ -380,34 +498,7 @@ export class PickupOrdersService {
 
     const page = query.page || 1;
     const limit = query.limit || 10;
-    const skip = (page - 1) * limit;
-
-    const [items, totalItems] = await Promise.all([
-      this.prisma.pickupOrder.findMany({
-        where,
-        skip,
-        take: limit,
-        orderBy: [{ pickupDate: 'desc' }, { pickupTime: 'desc' }],
-        include: {
-          branch: { select: { id: true, name: true, phone: true, streetAddress: true } },
-          items: { include: { menuItem: true } },
-          payments: {
-            select: {
-              id: true,
-              transactionCode: true,
-              provider: true,
-              status: true,
-              amount: true,
-              paidAt: true,
-              refundedAt: true,
-              refundReason: true,
-            },
-            orderBy: { createdAt: 'desc' },
-          },
-        },
-      }),
-      this.prisma.pickupOrder.count({ where }),
-    ]);
+    const { items, totalItems } = await this.findPaginatedPickupOrders(where, page, limit);
 
     return {
       items,
@@ -418,38 +509,11 @@ export class PickupOrdersService {
   async getMyPickupOrders(user: ICurrentUser, query: PaginationQueryDto) {
     const page = query.page || 1;
     const limit = query.limit || 10;
-    const skip = (page - 1) * limit;
-
-    const where: Prisma.PickupOrderWhereInput = {
-      userId: user.id,
-    };
-
-    const [items, totalItems] = await Promise.all([
-      this.prisma.pickupOrder.findMany({
-        where,
-        skip,
-        take: limit,
-        orderBy: [{ pickupDate: 'desc' }, { pickupTime: 'desc' }],
-        include: {
-          branch: { select: { id: true, name: true, phone: true, streetAddress: true } },
-          items: { include: { menuItem: true } },
-          payments: {
-            select: {
-              id: true,
-              transactionCode: true,
-              provider: true,
-              status: true,
-              amount: true,
-              paidAt: true,
-              refundedAt: true,
-              refundReason: true,
-            },
-            orderBy: { createdAt: 'desc' },
-          },
-        },
-      }),
-      this.prisma.pickupOrder.count({ where }),
-    ]);
+    const { items, totalItems } = await this.findPaginatedPickupOrders(
+      { userId: user.id },
+      page,
+      limit,
+    );
 
     const enriched = items.map((order) => {
       const qrPayload = this.buildQrPayload(order);
@@ -473,23 +537,7 @@ export class PickupOrdersService {
   async getPickupOrderById(id: string, user?: ICurrentUser) {
     const order = await this.prisma.pickupOrder.findFirst({
       where: this.buildOrderLookupWhere(id, !user),
-      include: {
-        branch: true,
-        items: { include: { menuItem: true } },
-        payments: {
-          select: {
-            id: true,
-            transactionCode: true,
-            provider: true,
-            status: true,
-            amount: true,
-            paidAt: true,
-            refundedAt: true,
-            refundReason: true,
-          },
-          orderBy: { createdAt: 'desc' },
-        },
-      },
+      include: PICKUP_DETAIL_INCLUDE,
     });
 
     if (!order) {
@@ -549,31 +597,11 @@ export class PickupOrdersService {
         throw new ConflictException('Trạng thái đơn hàng vừa thay đổi, không thể hủy.');
       }
 
-      await tx.paymentTransaction.updateMany({
-        where: { pickupOrderId: order.id, status: PaymentStatus.PENDING },
-        data: { status: PaymentStatus.EXPIRED },
-      });
-      await this.paymentsService.markRefunded({ pickupOrderId: order.id }, refundReason, tx);
+      await this.expirePendingAndRefundPayments(tx, order.id, refundReason);
 
       return tx.pickupOrder.findUniqueOrThrow({
         where: { id: order.id },
-        include: {
-          branch: true,
-          items: { include: { menuItem: true } },
-          payments: {
-            select: {
-              id: true,
-              transactionCode: true,
-              provider: true,
-              status: true,
-              amount: true,
-              paidAt: true,
-              refundedAt: true,
-              refundReason: true,
-            },
-            orderBy: { createdAt: 'desc' },
-          },
-        },
+        include: PICKUP_DETAIL_INCLUDE,
       });
     });
 
@@ -645,14 +673,10 @@ export class PickupOrdersService {
       }
 
       if (dto.status === PickupOrderStatus.CANCELLED) {
-        await tx.paymentTransaction.updateMany({
-          where: { pickupOrderId: order.id, status: PaymentStatus.PENDING },
-          data: { status: PaymentStatus.EXPIRED },
-        });
-        await this.paymentsService.markRefunded(
-          { pickupOrderId: order.id },
-          dto.cancelledReason || 'Nhà hàng hủy đơn',
+        await this.expirePendingAndRefundPayments(
           tx,
+          order.id,
+          dto.cancelledReason || 'Nhà hàng hủy đơn',
         );
       }
 
@@ -680,13 +704,8 @@ export class PickupOrdersService {
 
       this.mailService
         .sendPickupOrderPreparingEmail(recipientEmail, {
-          customerName: updated.customerName,
-          orderCode: updated.orderCode,
-          branchName: updated.branch?.name || 'FoodHub Restaurant',
-          branchAddress: updated.branch?.streetAddress || updated.branch?.address || null,
-          branchPhone: updated.branch?.phone || null,
+          ...this.buildPickupEmailBaseInfo(updated),
           pickupDate: dateStr,
-          pickupTime: updated.pickupTime,
           itemCount: updated.items?.length || 0,
           items: (updated.items || []).map((i) => ({
             name: i.menuItem?.name || 'Món ăn',
@@ -702,12 +721,7 @@ export class PickupOrdersService {
     if (dto.status === PickupOrderStatus.READY && recipientEmail && emailAllowed) {
       this.mailService
         .sendPickupOrderReadyEmail(recipientEmail, {
-          customerName: updated.customerName,
-          orderCode: updated.orderCode,
-          branchName: updated.branch?.name || 'FoodHub Restaurant',
-          branchAddress: updated.branch?.streetAddress || updated.branch?.address || null,
-          branchPhone: updated.branch?.phone || null,
-          pickupTime: updated.pickupTime,
+          ...this.buildPickupEmailBaseInfo(updated),
           totalAmount: Number(updated.totalAmount),
           itemCount: updated.items?.length || 0,
         })
@@ -751,23 +765,7 @@ export class PickupOrdersService {
 
     const order = await this.prisma.pickupOrder.findFirst({
       where: this.buildOrderLookupWhere(cleanCode),
-      include: {
-        branch: true,
-        items: { include: { menuItem: true } },
-        payments: {
-          select: {
-            id: true,
-            transactionCode: true,
-            provider: true,
-            status: true,
-            amount: true,
-            paidAt: true,
-            refundedAt: true,
-            refundReason: true,
-          },
-          orderBy: { createdAt: 'desc' },
-        },
-      },
+      include: PICKUP_DETAIL_INCLUDE,
     });
 
     if (!order) {

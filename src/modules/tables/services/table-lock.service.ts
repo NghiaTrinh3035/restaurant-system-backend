@@ -347,7 +347,7 @@ export class TableLockService {
       String(indexTtlSeconds),
     );
 
-    let luaOutcome: { status: string; released?: string[] } = { status: 'ERR' };
+    let luaOutcome: { status: string; released?: string[] };
     try {
       luaOutcome = JSON.parse(String(rawLuaResult)) as { status: string; released?: string[] };
     } catch {

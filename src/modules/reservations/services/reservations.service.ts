@@ -4,7 +4,6 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
-  UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -16,7 +15,6 @@ import {
   PaymentPurpose,
   PaymentStatus,
   ReservationStatus,
-  RestaurantTableStatus,
   Prisma,
   Role,
 } from '@prisma/client';
@@ -51,9 +49,16 @@ import {
   RESERVATION_FULL_INCLUDE,
   RESERVATION_LIST_INCLUDE,
   RESERVATION_WITH_USER_INCLUDE,
-  buildReservationConfirmedMailPayload,
   enrichMyReservationItem,
 } from '../helpers/reservation-bill.helper';
+import {
+  cancelStaleAwaitingReservationsInTx,
+  dispatchReservationStatusSideEffects,
+  extractAssignTableIds,
+  extractRequestedTableIds,
+  validateAssignedTablesInTx,
+  validateSelectedTablesForBooking,
+} from '../helpers/reservation-lifecycle.helper';
 import {
   generateReservationQrPngBuffer,
   verifyReservationQrSignature,
@@ -109,51 +114,14 @@ export class ReservationsService {
       );
     }
 
-    const rawTableIds: string[] = [];
-    if (dto.tableIds && dto.tableIds.length > 0) {
-      rawTableIds.push(...dto.tableIds);
-    } else if (dto.tableId) {
-      rawTableIds.push(dto.tableId);
-    }
-    const requestedTableIds = Array.from(new Set(rawTableIds));
-    if (requestedTableIds.length > MAX_RESERVATION_TABLES) {
-      throw new BadRequestException(
-        `Chỉ được chọn tối đa ${MAX_RESERVATION_TABLES} bàn cho một đơn đặt bàn.`,
-      );
-    }
-
-    const selectedTables = requestedTableIds.map((tableId) => {
-      const found = branch.tables.find((t) => t.id === tableId);
-      if (!found) {
-        throw new BadRequestException('Bàn đã chọn không tồn tại hoặc đang tạm ngưng phục vụ.');
-      }
-      return found;
-    });
-
-    if (selectedTables.length > 0) {
-      if (!user) {
-        throw new UnauthorizedException('Vui lòng đăng nhập để đặt bàn theo vị trí đã chọn.');
-      }
-      const totalSelectedSeats = selectedTables.reduce((sum, t) => sum + t.tableType.capacity, 0);
-      if (totalSelectedSeats < dto.guestCount) {
-        throw new BadRequestException(
-          `Tổng sức chứa các bàn đã chọn (${totalSelectedSeats} chỗ) chưa đủ cho ${dto.guestCount} khách.`,
-        );
-      }
-      for (const table of selectedTables) {
-        const slot = {
-          branchId: dto.branchId,
-          tableId: table.id,
-          date: dto.reservationDate,
-          time: dto.reservationTime,
-        };
-        if ((await this.tableLockService.getLockOwner(slot)) !== user.id) {
-          throw new BadRequestException(
-            `Thời gian giữ bàn ${table.tableNumber} đã hết hoặc bàn không còn được giữ cho bạn. Vui lòng quay lại chọn bàn.`,
-          );
-        }
-      }
-    }
+    const requestedTableIds = extractRequestedTableIds(dto);
+    const selectedTables = await validateSelectedTablesForBooking(
+      branch.tables,
+      requestedTableIds,
+      dto,
+      user,
+      this.tableLockService,
+    );
 
     const preOrderLines = await this.resolvePreOrderLines(dto.branchId, dto.preOrders);
     const requiresOnlineDeposit = Boolean(dto.paymentProvider && preOrderLines.length > 0);
@@ -167,30 +135,8 @@ export class ReservationsService {
     try {
       createdId = await this.prisma.$transaction(
         async (tx) => {
-          // Hủy các phiên thanh toán dở trước đó của cùng người dùng để tránh kẹt giao dịch cũ
           if (user) {
-            const staleAwaiting = await tx.reservation.findMany({
-              where: {
-                branchId: dto.branchId,
-                userId: user.id,
-                status: ReservationStatus.AWAITING_PAYMENT,
-              },
-              select: { id: true },
-            });
-            if (staleAwaiting.length > 0) {
-              const staleIds = staleAwaiting.map((s) => s.id);
-              await tx.reservation.updateMany({
-                where: { id: { in: staleIds } },
-                data: {
-                  status: ReservationStatus.CANCELLED,
-                  cancelledReason: 'Khách hàng tạo phiên đặt bàn mới.',
-                },
-              });
-              await tx.paymentTransaction.updateMany({
-                where: { reservationId: { in: staleIds }, status: PaymentStatus.PENDING },
-                data: { status: PaymentStatus.EXPIRED },
-              });
-            }
+            await cancelStaleAwaitingReservationsInTx(tx, dto.branchId, user.id);
           }
 
           const reservations = await this.availability.getActiveReservations(dto.branchId, dto.reservationDate, tx);
@@ -200,23 +146,15 @@ export class ReservationsService {
             throw new BadRequestException('Bạn đã có một đơn đặt bàn trùng khung giờ này tại chi nhánh.');
           }
 
-          if (selectedTables.length > 0) {
-            for (const table of selectedTables) {
-              if (overlapping.some((r) => getReservationTableIds(r).includes(table.id))) {
-                throw new BadRequestException(`Bàn ${table.tableNumber} đã được đặt trong khung giờ này.`);
-              }
-            }
-          } else if (
-            this.availability.countRemainingTables(
-              branch.tables,
-              reservations,
-              dto.guestCount,
-              reqMins,
-              window.slotDuration,
-            ) <= 0
-          ) {
-            throw new BadRequestException('Khung giờ này đã kín bàn phù hợp. Vui lòng chọn khung giờ khác.');
-          }
+          this.assertBookingSlotCapacity(
+            branch.tables,
+            selectedTables,
+            reservations,
+            overlapping,
+            dto.guestCount,
+            reqMins,
+            window.slotDuration,
+          );
 
           const primaryTable = selectedTables[0];
           const reservation = await tx.reservation.create({
@@ -272,46 +210,20 @@ export class ReservationsService {
 
     // Đặt cọc online: giữ bàn ở trạng thái khóa tạm 15 phút cho tới khi cổng thanh toán xác nhận
     if (requiresOnlineDeposit && dto.paymentProvider) {
-      let paymentRes: Awaited<ReturnType<PaymentsService['createPayment']>>;
-      try {
-        paymentRes = await this.paymentsService.createPayment(
-          {
-            provider: dto.paymentProvider,
-            purpose: PaymentPurpose.RESERVATION_DEPOSIT,
-            reservationId: created.id,
-          },
-          user,
-          rawClientIp,
-        );
-      } catch (err) {
-        await this.prisma.reservation.updateMany({
-          where: { id: created.id, status: ReservationStatus.AWAITING_PAYMENT },
-          data: {
-            status: ReservationStatus.CANCELLED,
-            cancelledReason: 'Không thể khởi tạo giao dịch thanh toán cọc.',
-          },
-        });
-        throw err;
-      }
-
-      if (requestedTableIds.length > 0 && user) {
-        await this.tableLockService.extendSlotLocks(
-          dto.branchId,
-          requestedTableIds,
-          dto.reservationDate,
-          dto.reservationTime,
-          user.id,
-          900,
-        );
-      }
-
-      return {
-        ...created,
-        payment: paymentRes,
-        payUrl: paymentRes.payUrl,
-      };
+      return this.initiateOnlineDepositForReservation(created, dto, requestedTableIds, user, rawClientIp);
     }
 
+    await this.dispatchCreatedReservationSideEffects(dto, created, requestedTableIds, user);
+
+    return created;
+  }
+
+  private async dispatchCreatedReservationSideEffects(
+    dto: CreateReservationDto,
+    created: Prisma.ReservationGetPayload<{ include: typeof RESERVATION_FULL_INCLUDE }>,
+    requestedTableIds: string[],
+    user?: ICurrentUser,
+  ): Promise<void> {
     if (requestedTableIds.length > 0 && user) {
       await this.tableLockService.consumeSlotLocks(
         dto.branchId,
@@ -340,8 +252,84 @@ export class ReservationsService {
         err,
       );
     });
+  }
 
-    return created;
+  private assertBookingSlotCapacity(
+    branchTables: Parameters<ReservationAvailabilityService['countRemainingTables']>[0],
+    selectedTables: Array<{ id: string; tableNumber: string }>,
+    reservations: Parameters<ReservationAvailabilityService['countRemainingTables']>[1],
+    overlapping: Parameters<ReservationAvailabilityService['countRemainingTables']>[1],
+    guestCount: number,
+    reqMins: number,
+    slotDuration: number,
+  ): void {
+    if (selectedTables.length > 0) {
+      for (const table of selectedTables) {
+        if (overlapping.some((r) => getReservationTableIds(r).includes(table.id))) {
+          throw new BadRequestException(`Bàn ${table.tableNumber} đã được đặt trong khung giờ này.`);
+        }
+      }
+      return;
+    }
+
+    if (
+      this.availability.countRemainingTables(
+        branchTables,
+        reservations,
+        guestCount,
+        reqMins,
+        slotDuration,
+      ) <= 0
+    ) {
+      throw new BadRequestException('Khung giờ này đã kín bàn phù hợp. Vui lòng chọn khung giờ khác.');
+    }
+  }
+
+  private async initiateOnlineDepositForReservation<T extends { id: string }>(
+    created: T,
+    dto: CreateReservationDto,
+    requestedTableIds: string[],
+    user?: ICurrentUser,
+    rawClientIp?: string,
+  ) {
+    let paymentRes: Awaited<ReturnType<PaymentsService['createPayment']>>;
+    try {
+      paymentRes = await this.paymentsService.createPayment(
+        {
+          provider: dto.paymentProvider!,
+          purpose: PaymentPurpose.RESERVATION_DEPOSIT,
+          reservationId: created.id,
+        },
+        user,
+        rawClientIp,
+      );
+    } catch (err) {
+      await this.prisma.reservation.updateMany({
+        where: { id: created.id, status: ReservationStatus.AWAITING_PAYMENT },
+        data: {
+          status: ReservationStatus.CANCELLED,
+          cancelledReason: 'Không thể khởi tạo giao dịch thanh toán cọc.',
+        },
+      });
+      throw err;
+    }
+
+    if (requestedTableIds.length > 0 && user) {
+      await this.tableLockService.extendSlotLocks(
+        dto.branchId,
+        requestedTableIds,
+        dto.reservationDate,
+        dto.reservationTime,
+        user.id,
+        900,
+      );
+    }
+
+    return {
+      ...created,
+      payment: paymentRes,
+      payUrl: paymentRes.payUrl,
+    };
   }
 
   /**
@@ -721,18 +709,7 @@ export class ReservationsService {
       throw new BadRequestException('Đơn đặt bàn đã kết thúc hoặc đang chờ thanh toán, không thể cập nhật.');
     }
 
-    const requestedAssignIds =
-      dto.tableIds && dto.tableIds.length > 0
-        ? Array.from(new Set(dto.tableIds))
-        : dto.tableId
-          ? [dto.tableId]
-          : null;
-
-    if (requestedAssignIds && requestedAssignIds.length > MAX_RESERVATION_TABLES) {
-      throw new BadRequestException(
-        `Chỉ được gán tối đa ${MAX_RESERVATION_TABLES} bàn cho một đơn đặt bàn.`,
-      );
-    }
+    const requestedAssignIds = extractAssignTableIds(dto);
 
     const targetTableIds = requestedAssignIds ?? getReservationTableIds(reservation);
     const primaryTableId = targetTableIds[0] ?? null;
@@ -744,35 +721,7 @@ export class ReservationsService {
       updated = await this.prisma.$transaction(
         async (tx) => {
           if (requestedAssignIds) {
-            const validTables = await tx.restaurantTable.findMany({
-              where: {
-                id: { in: requestedAssignIds },
-                branchId: reservation.branchId,
-                isActive: true,
-                status: { not: RestaurantTableStatus.MAINTENANCE },
-              },
-              select: { id: true, tableNumber: true },
-            });
-            if (validTables.length !== requestedAssignIds.length) {
-              throw new BadRequestException(
-                'Một hoặc nhiều bàn được chọn không hợp lệ, đang bảo trì hoặc không thuộc chi nhánh này.',
-              );
-            }
-
-            const dateStr = reservation.reservationDate.toISOString().split('T')[0];
-            const activeSlots = await this.availability.getActiveReservations(reservation.branchId, dateStr, tx);
-            const overlapping = this.availability
-              .filterOverlapping(
-                activeSlots,
-                timeStringToMinutes(reservation.reservationTime),
-                reservation.slotDurationMinutes,
-              )
-              .filter((r) => r.id !== reservation.id);
-            for (const table of validTables) {
-              if (overlapping.some((r) => getReservationTableIds(r).includes(table.id))) {
-                throw new BadRequestException(`Bàn ${table.tableNumber} đã có đơn trùng khung giờ này.`);
-              }
-            }
+            await validateAssignedTablesInTx(tx, this.availability, reservation, requestedAssignIds);
           }
 
           const claim = await tx.reservation.updateMany({
@@ -832,117 +781,27 @@ export class ReservationsService {
       throw err;
     }
 
-    if (
-      dto.status === ReservationStatus.CONFIRMED &&
-      reservation.status !== ReservationStatus.CONFIRMED
-    ) {
-      this.notificationsService.onReservationConfirmed(updated).catch((err) => {
-        this.logger.error(
-          `[Notification] Gửi thông báo xác nhận đặt bàn cho khách thất bại (${updated.reservationCode}):`,
-          err,
-        );
-      });
-
-      const recipientEmail = updated.customerEmail || updated.user?.email;
-      const emailAllowed = recipientEmail
-        ? await this.notificationsService.isEmailCategoryEnabled(updated.userId, 'reservation')
-        : false;
-      if (recipientEmail && emailAllowed) {
-        this.mailService
-          .sendReservationConfirmedEmail(
-            recipientEmail,
-            buildReservationConfirmedMailPayload(updated),
-          )
-          .catch((err) => {
-            this.logger.error(`[Mail] Gửi email xác nhận đặt bàn thất bại cho ${recipientEmail}:`, err);
-          });
-      }
-    }
-
-    if (dto.status === ReservationStatus.CANCELLED) {
-      this.notificationsService
-        .onReservationCancelledByStaff(updated, dto.note || 'Nhà hàng hủy đặt bàn')
-        .catch((err) => {
-          this.logger.error(
-            `[Notification] Gửi thông báo hủy đặt bàn cho khách thất bại (${updated.reservationCode}):`,
-            err,
-          );
-        });
-    }
-
-    if (dto.status === ReservationStatus.NO_SHOW) {
-      this.notificationsService.onReservationNoShow(updated).catch((err) => {
-        this.logger.error(
-          `[Notification] Gửi thông báo vắng mặt cho khách thất bại (${updated.reservationCode}):`,
-          err,
-        );
-      });
-    }
-
-    if (dto.status === ReservationStatus.SEATED && targetTableIds.length > 0) {
-      try {
-        await this.tablesService.updateTablesStatusBatch(
-          reservation.branchId,
-          targetTableIds,
-          { status: RestaurantTableStatus.OCCUPIED, note: `Khách ${reservation.customerName} đang dùng bữa` },
-          user,
-        );
-      } catch {
-        // Tiếp tục dù lỗi đồng bộ bàn hoặc socket
-      }
-      if (primaryTableId) {
-        try {
-          await this.dineInService.ensureInvoiceForSeatedReservation(primaryTableId, updated.id);
-        } catch (err) {
-          this.logger.error(`[DineIn] Không thể mở hóa đơn khi nhận bàn cho ${updated.reservationCode}:`, err);
-        }
-      }
-    }
-
-    if (dto.status === ReservationStatus.COMPLETED) {
-      try {
-        await this.dineInService.closeOrFinalizeReservationInvoices(updated.id, 'COMPLETED');
-      } catch (err) {
-        this.logger.error(`[DineIn] Không thể chốt hóa đơn cho đơn ${updated.reservationCode}:`, err);
-      }
-      if (targetTableIds.length > 0) {
-        try {
-          await this.tablesService.updateTablesStatusBatch(
-            reservation.branchId,
-            targetTableIds,
-            { status: RestaurantTableStatus.DIRTY, note: `Khách vừa dùng bữa xong (${reservation.reservationCode})` },
-            user,
-          );
-        } catch {
-          // Tiếp tục dù lỗi đồng bộ bàn hoặc socket
-        }
-      }
-    }
-
-    if ((dto.status === ReservationStatus.CANCELLED || dto.status === ReservationStatus.NO_SHOW) && targetTableIds.length > 0) {
-      try {
-        await this.dineInService.closeOrFinalizeReservationInvoices(updated.id, 'CANCELLED');
-      } catch (err) {
-        this.logger.error(`[DineIn] Không thể hủy hóa đơn cho đơn ${updated.reservationCode}:`, err);
-      }
-      try {
-        await this.tablesService.updateTablesStatusBatch(
-          reservation.branchId,
-          targetTableIds,
-          { status: RestaurantTableStatus.AVAILABLE, note: `Giải phóng bàn sau khi hủy đơn ${reservation.reservationCode}` },
-          user,
-          RestaurantTableStatus.OCCUPIED,
-        );
-      } catch {
-        // Tiếp tục dù lỗi đồng bộ bàn hoặc socket
-      }
-    }
-
-    try {
-      this.tablesGateway.notifyReservationUpdated(reservation.branchId, updated);
-    } catch {
-      // Bỏ qua lỗi socket nếu có
-    }
+    await dispatchReservationStatusSideEffects(
+      {
+        notificationsService: this.notificationsService,
+        mailService: this.mailService,
+        tablesService: this.tablesService,
+        dineInService: this.dineInService,
+        tablesGateway: this.tablesGateway,
+        logger: this.logger,
+      },
+      {
+        previousStatus: reservation.status,
+        branchId: reservation.branchId,
+        customerName: reservation.customerName,
+        reservationCode: reservation.reservationCode,
+        dto,
+        updated,
+        targetTableIds,
+        primaryTableId,
+        user,
+      },
+    );
 
     return updated;
   }

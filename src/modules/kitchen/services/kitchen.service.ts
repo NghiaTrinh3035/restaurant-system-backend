@@ -137,7 +137,20 @@ export class KitchenService {
       });
     }
 
-    // Tính toán số lượng KPI của bếp
+    const summary = this.computeQueueSummary(dineInBatches, pickupOrders);
+
+    return {
+      branchId,
+      summary,
+      dineInBatches,
+      pickupOrders,
+    };
+  }
+
+  private computeQueueSummary(
+    dineInBatches: DineInBatchPayload[],
+    pickupOrders: PickupOrderPayload[],
+  ) {
     let queuedCount = 0;
     let preparingCount = 0;
     let readyCount = 0;
@@ -157,15 +170,10 @@ export class KitchenService {
     }
 
     return {
-      branchId,
-      summary: {
-        queuedCount,
-        preparingCount,
-        readyCount,
-        totalActive: queuedCount + preparingCount + readyCount,
-      },
-      dineInBatches,
-      pickupOrders,
+      queuedCount,
+      preparingCount,
+      readyCount,
+      totalActive: queuedCount + preparingCount + readyCount,
     };
   }
 

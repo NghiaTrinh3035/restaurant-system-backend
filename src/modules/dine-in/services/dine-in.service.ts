@@ -624,12 +624,12 @@ export class DineInService {
             const remainingToPay = Math.max(0, finalAmount - alreadyPaid);
 
             if (remainingToPay > 0) {
-              const normalizedProvider =
-                dto.paymentMethod === 'MOMO'
-                  ? PaymentProvider.MOMO
-                  : dto.paymentMethod === 'SEPAY'
-                    ? PaymentProvider.SEPAY
-                    : PaymentProvider.CASH;
+              let normalizedProvider: PaymentProvider = PaymentProvider.CASH;
+              if (dto.paymentMethod === 'MOMO') {
+                normalizedProvider = PaymentProvider.MOMO;
+              } else if (dto.paymentMethod === 'SEPAY') {
+                normalizedProvider = PaymentProvider.SEPAY;
+              }
               const transactionCode = generateTransactionCode(normalizedProvider);
 
               await tx.paymentTransaction.create({

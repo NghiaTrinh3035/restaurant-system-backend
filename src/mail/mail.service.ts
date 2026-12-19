@@ -48,7 +48,7 @@ export interface SendMailOptions {
     contentType?: string;
   }>;
   type?: string;
-  data?: Record<string, any>;
+  data?: Record<string, unknown>;
   senderName?: string;
 }
 
@@ -99,7 +99,7 @@ export class MailService {
         ...(options.attachments ? { attachments: options.attachments } : {}),
       });
       this.logger.log(`[Development] Đã gửi email [${type}] thành công tới ${options.to} qua SMTP`);
-    } catch (error: any) {
+    } catch (error: unknown) {
       const errorMessage = error instanceof Error ? error.message : String(error);
       this.logger.error(`Lỗi gửi mail qua SMTP tới ${options.to}: ${errorMessage}`);
 
@@ -127,7 +127,13 @@ export class MailService {
       const mailFrom = this.configService.get<string>('MAIL_FROM');
       let senderName = options.senderName;
       if (!senderName && mailFrom) {
-        senderName = mailFrom.replace(/<.*>/, '').replace(/"/g, '').trim();
+        const angleStart = mailFrom.indexOf('<');
+        const angleEnd = angleStart >= 0 ? mailFrom.indexOf('>', angleStart) : -1;
+        const withoutEmail =
+          angleStart >= 0 && angleEnd > angleStart
+            ? `${mailFrom.slice(0, angleStart)}${mailFrom.slice(angleEnd + 1)}`
+            : mailFrom;
+        senderName = withoutEmail.replace(/"/g, '').trim();
       }
 
       const payload = {
@@ -184,45 +190,42 @@ export class MailService {
     });
   }
 
-  /**
-   * Gửi email xác nhận đặt bàn khi nhân viên duyệt đơn (CONFIRMED) kèm mã QR Check-in.
-   */
-  async sendReservationConfirmedEmail(
-    to: string,
-    data: ReservationConfirmedEmailData,
-  ): Promise<void> {
+  private async sendReservationEmailWithQr(params: {
+    to: string;
+    subject: string;
+    type: string;
+    reservationCode: string;
+    branchId?: string | null;
+    qrImageUrl?: string | null;
+    buildHtml: (qrImageUrl: string) => string;
+  }): Promise<void> {
     const qrSecret = this.configService.getOrThrow<string>('JWT_ACCESS_SECRET');
     const backendPublicUrl = this.configService.getOrThrow<string>('BACKEND_PUBLIC_URL');
     const paymentCallbackBaseUrl = this.configService.getOrThrow<string>('PAYMENT_CALLBACK_BASE_URL');
     const qrImageUrl =
-      data.qrImageUrl ||
+      params.qrImageUrl ||
       buildReservationQrImageUrl({
-        reservationCode: data.reservationCode,
+        reservationCode: params.reservationCode,
         secret: qrSecret,
         backendPublicUrl,
         paymentCallbackBaseUrl,
       });
-    const enrichedData: ReservationConfirmedEmailData = {
-      ...data,
-      qrImageUrl,
-    };
-    const subject = `🍽️ Xác nhận đặt bàn thành công [${data.reservationCode}] — FoodHub`;
-    const html = buildReservationConfirmedEmailTemplate(enrichedData);
+    const html = params.buildHtml(qrImageUrl);
     const qrBuffer = await generateReservationQrPngBuffer({
-      reservationCode: data.reservationCode,
-      branchId: data.branchId || '',
+      reservationCode: params.reservationCode,
+      branchId: params.branchId || '',
     }).catch(() => null);
 
     await this.sendMail({
-      to,
-      subject,
+      to: params.to,
+      subject: params.subject,
       html,
       ...(qrBuffer && qrImageUrl
         ? {
             smtpHtml: html.replace(qrImageUrl, 'cid:reservation-qr'),
             attachments: [
               {
-                filename: `qr-checkin-${data.reservationCode}.png`,
+                filename: `qr-checkin-${params.reservationCode}.png`,
                 content: qrBuffer,
                 cid: 'reservation-qr',
                 contentType: 'image/png',
@@ -230,8 +233,26 @@ export class MailService {
             ],
           }
         : {}),
+      type: params.type,
+      data: { reservationCode: params.reservationCode, qrImageUrl },
+    });
+  }
+
+  /**
+   * Gửi email xác nhận đặt bàn khi nhân viên duyệt đơn (CONFIRMED) kèm mã QR Check-in.
+   */
+  async sendReservationConfirmedEmail(
+    to: string,
+    data: ReservationConfirmedEmailData,
+  ): Promise<void> {
+    await this.sendReservationEmailWithQr({
+      to,
+      subject: `🍽️ Xác nhận đặt bàn thành công [${data.reservationCode}] — FoodHub`,
       type: 'RESERVATION_CONFIRMED',
-      data: { reservationCode: data.reservationCode, qrImageUrl },
+      reservationCode: data.reservationCode,
+      branchId: data.branchId,
+      qrImageUrl: data.qrImageUrl,
+      buildHtml: (qrImageUrl) => buildReservationConfirmedEmailTemplate({ ...data, qrImageUrl }),
     });
   }
 
@@ -242,50 +263,17 @@ export class MailService {
     to: string,
     data: ReservationReminderEmailData,
   ): Promise<void> {
-    const qrSecret = this.configService.getOrThrow<string>('JWT_ACCESS_SECRET');
-    const backendPublicUrl = this.configService.getOrThrow<string>('BACKEND_PUBLIC_URL');
-    const paymentCallbackBaseUrl = this.configService.getOrThrow<string>('PAYMENT_CALLBACK_BASE_URL');
-    const qrImageUrl =
-      data.qrImageUrl ||
-      buildReservationQrImageUrl({
-        reservationCode: data.reservationCode,
-        secret: qrSecret,
-        backendPublicUrl,
-        paymentCallbackBaseUrl,
-      });
     const appPublicUrl =
       data.appPublicUrl ?? this.configService.get<string>('APP_PUBLIC_URL') ?? null;
-    const enrichedData: ReservationReminderEmailData = {
-      ...data,
-      qrImageUrl,
-      appPublicUrl,
-    };
-    const subject = `⏰ Nhắc lịch hẹn dùng bữa lúc ${data.reservationTime} hôm nay [${data.reservationCode}] — FoodHub`;
-    const html = buildReservationReminderEmailTemplate(enrichedData);
-    const qrBuffer = await generateReservationQrPngBuffer({
-      reservationCode: data.reservationCode,
-      branchId: data.branchId || '',
-    }).catch(() => null);
-
-    await this.sendMail({
+    await this.sendReservationEmailWithQr({
       to,
-      subject,
-      html,
-      ...(qrBuffer && qrImageUrl
-        ? {
-            smtpHtml: html.replace(qrImageUrl, 'cid:reservation-qr'),
-            attachments: [
-              {
-                filename: `qr-checkin-${data.reservationCode}.png`,
-                content: qrBuffer,
-                cid: 'reservation-qr',
-                contentType: 'image/png',
-              },
-            ],
-          }
-        : {}),
+      subject: `⏰ Nhắc lịch hẹn dùng bữa lúc ${data.reservationTime} hôm nay [${data.reservationCode}] — FoodHub`,
       type: 'RESERVATION_REMINDER',
-      data: { reservationCode: data.reservationCode, qrImageUrl },
+      reservationCode: data.reservationCode,
+      branchId: data.branchId,
+      qrImageUrl: data.qrImageUrl,
+      buildHtml: (qrImageUrl) =>
+        buildReservationReminderEmailTemplate({ ...data, qrImageUrl, appPublicUrl }),
     });
   }
 

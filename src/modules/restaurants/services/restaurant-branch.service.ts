@@ -130,7 +130,9 @@ export class RestaurantBranchService {
     return enrichBranchWithStatus(restaurantBranch);
   }
 
-  async getRestaurantBranches(query?: QueryRestaurantBranchDto) {
+  private buildBranchWhereInput(
+    query?: QueryRestaurantBranchDto,
+  ): Prisma.RestaurantBranchWhereInput {
     const where: Prisma.RestaurantBranchWhereInput = {};
 
     if (query?.status) {
@@ -145,7 +147,7 @@ export class RestaurantBranchService {
       where.wardCode = query.wardCode;
     }
 
-    if (query?.search && query.search.trim()) {
+    if (query?.search?.trim()) {
       const term = query.search.trim();
       where.OR = [
         { name: { contains: term, mode: 'insensitive' } },
@@ -154,109 +156,113 @@ export class RestaurantBranchService {
       ];
     }
 
-    const hasDynamicFilterOrSort =
-      query?.isOpenNow !== undefined ||
-      (query?.lat !== undefined && query?.lng !== undefined);
+    return where;
+  }
 
-    if (hasDynamicFilterOrSort) {
-      const rawCacheKey = buildStableCacheKey(`${CACHE_PREFIX.BRANCHES}raw:`, {
-        status: query?.status,
-        provinceCode: query?.provinceCode,
-        wardCode: query?.wardCode,
-        search: query?.search?.trim().toLowerCase(),
-      });
-
-      let allBranches = await getCachedJson<BranchWithHoursAndLocation[]>(
-        this.redis,
-        rawCacheKey,
-      );
-
-      if (!allBranches) {
-        allBranches = await this.prismaService.restaurantBranch.findMany({
-          where,
-          orderBy: { name: 'asc' },
-          include: {
-            province: true,
-            ward: true,
-            operatingHours: {
-              orderBy: { dayOfWeek: 'asc' },
-            },
-          },
-        });
-        await setCachedJson(
-          this.redis,
-          rawCacheKey,
-          allBranches,
-          CACHE_TTL.BRANCH_LIST_SECONDS,
-        );
-      }
-
-      let enriched = allBranches.map((b) =>
-        enrichBranchWithStatus(b, query?.lat, query?.lng),
-      );
-
-      if (query?.isOpenNow !== undefined) {
-        enriched = enriched.filter((b) => b.isOpenNow === query.isOpenNow);
-      }
-
-      if (query?.lat !== undefined && query?.lng !== undefined) {
-        enriched.sort((a, b) => (a.distanceKm ?? 999999) - (b.distanceKm ?? 999999));
-      }
-
-      if (!query?.page && !query?.limit) {
-        return enriched;
-      }
-
-      const page = query?.page || 1;
-      const limit = query?.limit || 10;
-      const totalItems = enriched.length;
-      const items = enriched.slice((page - 1) * limit, page * limit);
-
-      return {
-        items,
-        meta: new PaginationMetaDto(page, limit, totalItems),
-      };
+  private async getCachedBranchList(
+    cacheKey: string,
+    where: Prisma.RestaurantBranchWhereInput,
+  ): Promise<BranchWithHoursAndLocation[]> {
+    const cached = await getCachedJson<BranchWithHoursAndLocation[]>(this.redis, cacheKey);
+    if (cached) {
+      return cached;
     }
 
-    if (
-      !query ||
-      (!query.page &&
-        !query.limit &&
-        !query.search &&
-        !query.status &&
-        !query.provinceCode &&
-        !query.wardCode)
-    ) {
-      const allKey = `${CACHE_PREFIX.BRANCHES}raw:all`;
-      let branches = await getCachedJson<BranchWithHoursAndLocation[]>(this.redis, allKey);
+    const branches = await this.prismaService.restaurantBranch.findMany({
+      where,
+      orderBy: { name: 'asc' },
+      include: {
+        province: true,
+        ward: true,
+        operatingHours: {
+          orderBy: { dayOfWeek: 'asc' },
+        },
+      },
+    });
+    await setCachedJson(this.redis, cacheKey, branches, CACHE_TTL.BRANCH_LIST_SECONDS);
+    return branches;
+  }
 
-      if (!branches) {
-        branches = await this.prismaService.restaurantBranch.findMany({
-          where,
-          orderBy: { name: 'asc' },
-          include: {
-            province: true,
-            ward: true,
-            operatingHours: {
-              orderBy: { dayOfWeek: 'asc' },
-            },
-          },
-        });
-        await setCachedJson(this.redis, allKey, branches, CACHE_TTL.BRANCH_LIST_SECONDS);
-      }
-
-      return branches.map((b) => enrichBranchWithStatus(b));
-    }
-
-    const page = query.page || 1;
-    const limit = query.limit || 10;
-    const skip = (page - 1) * limit;
-
-    const pageCacheKey = buildStableCacheKey(`${CACHE_PREFIX.BRANCHES}page:`, {
+  private async getBranchesWithDynamicFilter(
+    query: QueryRestaurantBranchDto,
+    where: Prisma.RestaurantBranchWhereInput,
+  ) {
+    const rawCacheKey = buildStableCacheKey(`${CACHE_PREFIX.BRANCHES}raw:`, {
       status: query.status,
       provinceCode: query.provinceCode,
       wardCode: query.wardCode,
       search: query.search?.trim().toLowerCase(),
+    });
+
+    const allBranches = await this.getCachedBranchList(rawCacheKey, where);
+    let enriched = allBranches.map((b) =>
+      enrichBranchWithStatus(b, query.lat, query.lng),
+    );
+
+    if (query.isOpenNow !== undefined) {
+      enriched = enriched.filter((b) => b.isOpenNow === query.isOpenNow);
+    }
+
+    if (query.lat !== undefined && query.lng !== undefined) {
+      enriched.sort((a, b) => (a.distanceKm ?? 999999) - (b.distanceKm ?? 999999));
+    }
+
+    if (!query.page && !query.limit) {
+      return enriched;
+    }
+
+    const page = query.page || 1;
+    const limit = query.limit || 10;
+    const totalItems = enriched.length;
+    const items = enriched.slice((page - 1) * limit, page * limit);
+
+    return {
+      items,
+      meta: new PaginationMetaDto(page, limit, totalItems),
+    };
+  }
+
+  private isUnfilteredBranchQuery(query?: QueryRestaurantBranchDto): boolean {
+    if (!query) {
+      return true;
+    }
+    return (
+      !query.page &&
+      !query.limit &&
+      !query.search &&
+      !query.status &&
+      !query.provinceCode &&
+      !query.wardCode
+    );
+  }
+
+  async getRestaurantBranches(query?: QueryRestaurantBranchDto) {
+    const where = this.buildBranchWhereInput(query);
+
+    const hasDynamicFilterOrSort =
+      query?.isOpenNow !== undefined ||
+      (query?.lat !== undefined && query?.lng !== undefined);
+
+    if (hasDynamicFilterOrSort && query) {
+      return this.getBranchesWithDynamicFilter(query, where);
+    }
+
+    if (this.isUnfilteredBranchQuery(query)) {
+      const allKey = `${CACHE_PREFIX.BRANCHES}raw:all`;
+      const branches = await this.getCachedBranchList(allKey, where);
+      return branches.map((b) => enrichBranchWithStatus(b));
+    }
+
+    const activeQuery = query as QueryRestaurantBranchDto;
+    const page = activeQuery.page || 1;
+    const limit = activeQuery.limit || 10;
+    const skip = (page - 1) * limit;
+
+    const pageCacheKey = buildStableCacheKey(`${CACHE_PREFIX.BRANCHES}page:`, {
+      status: activeQuery.status,
+      provinceCode: activeQuery.provinceCode,
+      wardCode: activeQuery.wardCode,
+      search: activeQuery.search?.trim().toLowerCase(),
       page,
       limit,
     });

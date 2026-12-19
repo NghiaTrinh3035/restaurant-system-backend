@@ -345,17 +345,17 @@ export function buildReservationConfirmedMailPayload(
       ? reservation.reservationDate.toISOString().slice(0, 10)
       : String(reservation.reservationDate).slice(0, 10);
   const { tableName, floor } = formatReservationTableNames(reservation);
-  const qrImageUrl =
-    reservation.qrImageUrl !== undefined
-      ? reservation.qrImageUrl
-      : qrConfig?.secret
-        ? buildReservationQrImageUrl({
-            reservationCode: reservation.reservationCode,
-            secret: qrConfig.secret,
-            backendPublicUrl: qrConfig.backendPublicUrl,
-            paymentCallbackBaseUrl: qrConfig.paymentCallbackBaseUrl,
-          })
-        : null;
+  let qrImageUrl: string | null = null;
+  if (reservation.qrImageUrl !== undefined) {
+    qrImageUrl = reservation.qrImageUrl;
+  } else if (qrConfig?.secret) {
+    qrImageUrl = buildReservationQrImageUrl({
+      reservationCode: reservation.reservationCode,
+      secret: qrConfig.secret,
+      backendPublicUrl: qrConfig.backendPublicUrl,
+      paymentCallbackBaseUrl: qrConfig.paymentCallbackBaseUrl,
+    });
+  }
 
   return {
     customerName: reservation.customerName,
@@ -409,12 +409,14 @@ export async function closeReservationInvoicesInTx(
   for (const inv of openInvoices) {
     const hasBatches = Array.isArray(inv.batches) && inv.batches.length > 0;
     const nextStatus = hasBatches ? InvoiceStatus.PAID : InvoiceStatus.CANCELLED;
-    const liveFoodTotal =
-      overrideFoodTotal !== undefined
-        ? overrideFoodTotal
-        : hasBatches
-          ? computeBatchesFoodTotal(inv.batches)
-          : Number(inv.subtotal);
+    let liveFoodTotal: number;
+    if (overrideFoodTotal !== undefined) {
+      liveFoodTotal = overrideFoodTotal;
+    } else if (hasBatches) {
+      liveFoodTotal = computeBatchesFoodTotal(inv.batches);
+    } else {
+      liveFoodTotal = Number(inv.subtotal);
+    }
     const finalAmt = Math.max(0, liveFoodTotal - Number(inv.discountAmount || 0));
 
     const closedInv = await tx.invoice.update({

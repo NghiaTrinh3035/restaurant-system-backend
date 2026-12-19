@@ -135,6 +135,39 @@ export async function runExpireUnpaidReservations(
   });
 }
 
+async function notifyBranchOverdueDirtyTables(
+  deps: Pick<TableMaintenanceDeps, 'redisClient' | 'notificationsService'>,
+  branchId: string,
+  tables: Array<{ id: string; tableNumber: string }>,
+  thresholdMs: number,
+  nowMs: number,
+): Promise<void> {
+  const { redisClient, notificationsService } = deps;
+  const dirtyMap = await redisClient.hgetall(`table:dirty-times:${branchId}`);
+  const alertedSet = await redisClient.smembers(`table:dirty-alerted:${branchId}`);
+  const alerted = new Set(alertedSet);
+
+  for (const tbl of tables) {
+    if (alerted.has(tbl.id)) continue;
+    const sinceRaw = dirtyMap[tbl.id];
+    const sinceMs = sinceRaw ? Number(sinceRaw) : 0;
+    if (!sinceMs || nowMs - sinceMs < thresholdMs) continue;
+
+    const added = await redisClient.sadd(`table:dirty-alerted:${branchId}`, tbl.id);
+    await redisClient.expire(`table:dirty-alerted:${branchId}`, 86400);
+    if (added === 1) {
+      notificationsService
+        .onTableDirtyOverdue({
+          branchId,
+          tableId: tbl.id,
+          tableNumber: tbl.tableNumber,
+          minutesDirty: Math.floor((nowMs - sinceMs) / 60000),
+        })
+        .catch(() => {});
+    }
+  }
+}
+
 // Cảnh báo cho Staff khi bàn ở trạng thái DIRTY quá lâu.
 export async function runCheckDirtyTableOverdues(
   deps: Pick<
@@ -142,7 +175,7 @@ export async function runCheckDirtyTableOverdues(
     'prisma' | 'redisClient' | 'notificationsService' | 'configService'
   >,
 ): Promise<void> {
-  const { prisma, redisClient, notificationsService, configService } = deps;
+  const { prisma, configService } = deps;
 
   const configuredMinutes = configService.get<number>('TABLE_DIRTY_ALERT_MINUTES');
   const thresholdMinutes =
@@ -171,29 +204,7 @@ export async function runCheckDirtyTableOverdues(
 
   const branchIds = Array.from(new Set(dirtyTables.map((t) => t.branchId)));
   for (const branchId of branchIds) {
-    const dirtyMap = await redisClient.hgetall(`table:dirty-times:${branchId}`);
-    const alertedSet = await redisClient.smembers(`table:dirty-alerted:${branchId}`);
-    const alerted = new Set(alertedSet);
-
     const branchDirtyTables = dirtyTables.filter((t) => t.branchId === branchId);
-    for (const tbl of branchDirtyTables) {
-      if (alerted.has(tbl.id)) continue;
-      const sinceRaw = dirtyMap[tbl.id];
-      const sinceMs = sinceRaw ? Number(sinceRaw) : 0;
-      if (!sinceMs || nowMs - sinceMs < thresholdMs) continue;
-
-      const added = await redisClient.sadd(`table:dirty-alerted:${branchId}`, tbl.id);
-      await redisClient.expire(`table:dirty-alerted:${branchId}`, 86400);
-      if (added === 1) {
-        notificationsService
-          .onTableDirtyOverdue({
-            branchId,
-            tableId: tbl.id,
-            tableNumber: tbl.tableNumber,
-            minutesDirty: Math.floor((nowMs - sinceMs) / 60000),
-          })
-          .catch(() => {});
-      }
-    }
+    await notifyBranchOverdueDirtyTables(deps, branchId, branchDirtyTables, thresholdMs, nowMs);
   }
 }
