@@ -296,6 +296,14 @@ export function buildPreOrderedItemsHtml(
   `;
 }
 
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 export function buildCtaButtonHtml(
   appPublicUrl: string | null | undefined,
   path: string,
@@ -303,7 +311,7 @@ export function buildCtaButtonHtml(
   marginTop = '20px',
 ): string {
   const safeUrl = appPublicUrl
-    ? escapeSafeHttpUrl(`${appPublicUrl.replace(/\/+$/, '')}${path}`)
+    ? escapeSafeHttpUrl(`${trimTrailingSlashes(appPublicUrl)}${path}`)
     : '';
   if (!safeUrl) {
     return '';
