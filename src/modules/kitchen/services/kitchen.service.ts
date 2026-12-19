@@ -46,6 +46,26 @@ type PickupOrderPayload = Prisma.PickupOrderGetPayload<{
   };
 }>;
 
+const ALLOWED_KITCHEN_ITEM_TRANSITIONS: Record<KitchenItemStatus, KitchenItemStatus[]> = {
+  [KitchenItemStatus.QUEUED]: [KitchenItemStatus.PREPARING, KitchenItemStatus.CANCELLED],
+  [KitchenItemStatus.PREPARING]: [KitchenItemStatus.READY, KitchenItemStatus.CANCELLED],
+  [KitchenItemStatus.READY]: [KitchenItemStatus.SERVED, KitchenItemStatus.CANCELLED],
+  [KitchenItemStatus.SERVED]: [],
+  [KitchenItemStatus.CANCELLED]: [],
+};
+
+const KITCHEN_ITEM_SOURCE_STATUSES: Record<KitchenItemStatus, KitchenItemStatus[]> = {
+  [KitchenItemStatus.QUEUED]: [],
+  [KitchenItemStatus.PREPARING]: [KitchenItemStatus.QUEUED],
+  [KitchenItemStatus.READY]: [KitchenItemStatus.PREPARING],
+  [KitchenItemStatus.SERVED]: [KitchenItemStatus.READY],
+  [KitchenItemStatus.CANCELLED]: [
+    KitchenItemStatus.QUEUED,
+    KitchenItemStatus.PREPARING,
+    KitchenItemStatus.READY,
+  ],
+};
+
 @Injectable()
 export class KitchenService {
   private readonly logger = new Logger(KitchenService.name);
@@ -215,6 +235,12 @@ export class KitchenService {
       throw new BadRequestException('Món ăn đã hoàn tất phục vụ hoặc đã hủy, không thể thay đổi trạng thái.');
     }
 
+    if (!ALLOWED_KITCHEN_ITEM_TRANSITIONS[item.status].includes(dto.status)) {
+      throw new BadRequestException(
+        `Không thể chuyển trạng thái món ăn từ ${item.status} sang ${dto.status}.`,
+      );
+    }
+
     const now = new Date();
     const updateData: Prisma.OrderItemUpdateInput = {
       status: dto.status,
@@ -307,6 +333,14 @@ export class KitchenService {
       'Bạn không có quyền thao tác trên bếp của chi nhánh khác.',
     );
 
+    const sourceStatuses = KITCHEN_ITEM_SOURCE_STATUSES[dto.status];
+    const hasEligibleItem = batch.items.some((item) => sourceStatuses.includes(item.status));
+    if (sourceStatuses.length === 0 || !hasEligibleItem) {
+      throw new BadRequestException(
+        `Không có món ăn nào trong đợt ở trạng thái hợp lệ để chuyển sang ${dto.status}.`,
+      );
+    }
+
     const now = new Date();
     const updateData: Prisma.OrderItemUpdateManyMutationInput = { status: dto.status };
     if (dto.status === KitchenItemStatus.PREPARING) updateData.preparedAt = now;
@@ -316,7 +350,7 @@ export class KitchenService {
     await this.prisma.orderItem.updateMany({
       where: {
         batchId,
-        status: { not: KitchenItemStatus.CANCELLED },
+        status: { in: sourceStatuses },
       },
       data: updateData,
     });

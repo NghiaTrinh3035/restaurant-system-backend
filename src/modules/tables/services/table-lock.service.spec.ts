@@ -1,7 +1,9 @@
 import { NotFoundException } from '@nestjs/common';
 import { RestaurantBranchStatus, RestaurantTableStatus, Role } from '@prisma/client';
-import { TableLockService } from './table-lock.service';
+import type Redis from 'ioredis';
 import * as reservationHelper from 'src/modules/reservations/helpers/reservation.helper';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { TableLockService } from './table-lock.service';
 
 describe('TableLockService (Real-time Redis Lock & Anti-Collision)', () => {
   const mockPrisma = {
@@ -12,6 +14,9 @@ describe('TableLockService (Real-time Redis Lock & Anti-Collision)', () => {
 
   const mockPipeline = {
     del: jest.fn().mockReturnThis(),
+    set: jest.fn().mockReturnThis(),
+    sadd: jest.fn().mockReturnThis(),
+    expire: jest.fn().mockReturnThis(),
     srem: jest.fn().mockReturnThis(),
     ttl: jest.fn().mockReturnThis(),
     exec: jest.fn().mockResolvedValue([]),
@@ -20,6 +25,7 @@ describe('TableLockService (Real-time Redis Lock & Anti-Collision)', () => {
   const mockRedis = {
     smembers: jest.fn().mockResolvedValue([]),
     mget: jest.fn().mockResolvedValue([]),
+    scan: jest.fn().mockResolvedValue(['0', []]),
     eval: jest.fn(),
     get: jest.fn(),
     srem: jest.fn(),
@@ -32,10 +38,12 @@ describe('TableLockService (Real-time Redis Lock & Anti-Collision)', () => {
     jest.clearAllMocks();
     jest.spyOn(reservationHelper, 'getLocalNow').mockReturnValue({
       date: '2026-12-12',
-      time: '12:00',
       minutes: 12 * 60,
     });
-    service = new TableLockService(mockPrisma as never, mockRedis as never);
+    service = new TableLockService(
+      mockPrisma as unknown as PrismaService,
+      mockRedis as unknown as Redis,
+    );
   });
 
   afterEach(() => {
@@ -52,7 +60,7 @@ describe('TableLockService (Real-time Redis Lock & Anti-Collision)', () => {
         branchId: 'b-missing',
         date: '2026-12-12',
         time: '19:00',
-        guestCount: 4,
+        partySize: 4,
       }),
     ).rejects.toThrow(NotFoundException);
   });
@@ -97,7 +105,7 @@ describe('TableLockService (Real-time Redis Lock & Anti-Collision)', () => {
         branchId: 'b1',
         date: '2026-12-12',
         time: '19:00',
-        guestCount: 2,
+        partySize: 2,
       },
       'user-me',
     );
@@ -193,5 +201,109 @@ describe('TableLockService (Real-time Redis Lock & Anti-Collision)', () => {
     );
     expect(allowed.success).toBe(true);
     expect(mockPipeline.exec).toHaveBeenCalled();
+  });
+
+  it('extends only locks owned by the requesting user and skips another user lock', async () => {
+    mockRedis.mget.mockResolvedValueOnce([
+      JSON.stringify({
+        tableId: 't1',
+        branchId: 'b1',
+        date: '2026-12-12',
+        time: '19:00',
+        lockedBy: 'owner-1',
+        userEmail: 'o@test.com',
+        lockedAt: '2026-12-12T10:00:00Z',
+        expiresAt: '2026-12-12T10:10:00Z',
+      }),
+      JSON.stringify({
+        tableId: 't2',
+        branchId: 'b1',
+        date: '2026-12-12',
+        time: '19:00',
+        lockedBy: 'other-user',
+        userEmail: 'x@test.com',
+        lockedAt: '2026-12-12T10:00:00Z',
+        expiresAt: '2026-12-12T10:10:00Z',
+      }),
+    ]);
+
+    await service.extendSlotLocks('b1', ['t1', 't2'], '2026-12-12', '19:00', 'owner-1', 900);
+    expect(mockPipeline.set).toHaveBeenCalledTimes(1);
+    expect(mockPipeline.expire).toHaveBeenCalledTimes(2);
+    expect(mockPipeline.exec).toHaveBeenCalledTimes(1);
+
+    mockPipeline.set.mockClear();
+    mockPipeline.exec.mockClear();
+    mockRedis.mget.mockResolvedValueOnce([
+      JSON.stringify({
+        tableId: 't2',
+        branchId: 'b1',
+        date: '2026-12-12',
+        time: '19:00',
+        lockedBy: 'other-user',
+      }),
+    ]);
+    await service.extendSlotLocks('b1', ['t2'], '2026-12-12', '19:00', 'owner-1', 900);
+    expect(mockPipeline.set).not.toHaveBeenCalled();
+    expect(mockPipeline.exec).not.toHaveBeenCalled();
+  });
+
+  it('consumes and releases slot locks cleanly and returns lock owner', async () => {
+    const ownerLock = JSON.stringify({
+      tableId: 't1',
+      branchId: 'b1',
+      date: '2026-12-12',
+      time: '19:00',
+      lockedBy: 'owner-1',
+    });
+
+    mockRedis.get.mockResolvedValueOnce(ownerLock);
+    expect(
+      await service.getLockOwner({ branchId: 'b1', tableId: 't1', date: '2026-12-12', time: '19:00' }),
+    ).toBe('owner-1');
+
+    mockRedis.get.mockResolvedValueOnce(ownerLock);
+    await service.consumeLock(
+      { branchId: 'b1', tableId: 't1', date: '2026-12-12', time: '19:00' },
+      'owner-1',
+    );
+    expect(mockPipeline.del).toHaveBeenCalledTimes(1);
+
+    mockRedis.mget.mockResolvedValueOnce([ownerLock]);
+    await service.consumeSlotLocks('b1', ['t1'], '2026-12-12', '19:00', 'other-user');
+    expect(mockPipeline.del).toHaveBeenCalledTimes(1);
+
+    mockRedis.mget.mockResolvedValueOnce([ownerLock]);
+    const released = await service.releaseSlotLocksByIds('b1', ['t1'], '2026-12-12', '19:00');
+    expect(released).toHaveLength(1);
+    expect(mockPipeline.del).toHaveBeenCalledTimes(2);
+  });
+
+  it('falls back to SCAN in getActiveLocks without branch/date index and prunes stale keys', async () => {
+    mockRedis.scan.mockResolvedValueOnce(['0', ['table:lock:b1:t1:2026-12-12:19:00']]);
+    mockRedis.mget.mockResolvedValueOnce([
+      JSON.stringify({
+        tableId: 't1',
+        branchId: 'b1',
+        date: '2026-12-12',
+        time: '19:00',
+        lockedBy: 'u1',
+      }),
+    ]);
+    mockPipeline.exec.mockResolvedValueOnce([[null, 300]]);
+
+    const active = await service.getActiveLocks();
+    expect(active).toHaveLength(1);
+    expect(active[0].ttl).toBe(300);
+
+    mockRedis.smembers.mockResolvedValueOnce(['table:lock:b1:t1:2026-12-12:19:00']);
+    mockRedis.mget.mockResolvedValueOnce([null]);
+    mockPipeline.exec.mockResolvedValueOnce([[null, -2]]);
+    const cleaned = await service.getActiveLocks('b1', '2026-12-12');
+    expect(cleaned).toEqual([]);
+    expect(mockRedis.srem).toHaveBeenCalledWith(
+      'table:lock-index:b1:2026-12-12',
+      'table:lock:b1:t1:2026-12-12:19:00',
+    );
   });
 });

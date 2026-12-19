@@ -57,7 +57,7 @@ jobs:
 
   build:
     name: Build
-    needs: [lint, test, security]
+    needs: [lint, test, security, integration]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -98,7 +98,7 @@ jobs:
         run: npx prisma generate
 
       - name: Run Jest unit & API integration tests with coverage
-        run: npx jest --coverage --coverageReporters=text-summary --coverageReporters=lcov
+        run: npm run test:cov
 
       - name: Upload coverage report artifact
         if: always()
@@ -107,6 +107,92 @@ jobs:
           name: backend-coverage-report
           path: coverage/
           retention-days: 14
+
+  integration:
+    name: Integration Test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_USER: foodhub_test
+          POSTGRES_PASSWORD: foodhub_test_pass
+          POSTGRES_DB: foodhub_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U foodhub_test -d foodhub_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli -a foodhub_redis_test ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        command: --requirepass foodhub_redis_test
+    env:
+      NODE_ENV: test
+      PORT: '3001'
+      APP_PUBLIC_URL: http://localhost:3000
+      BACKEND_PUBLIC_URL: http://localhost:3001
+      CORS_ALLOWED_ORIGINS: http://localhost:3000
+      DATABASE_URL: postgresql://foodhub_test:foodhub_test_pass@localhost:5432/foodhub_test?schema=public
+      REDIS_HOST: localhost
+      REDIS_PORT: '6379'
+      REDIS_USER: default
+      REDIS_PASS: foodhub_redis_test
+      REDIS_TLS: 'false'
+      JWT_ACCESS_SECRET: test-only-access-placeholder
+      JWT_REFRESH_SECRET: test-only-refresh-placeholder
+      JWT_ACCESS_EXPIRES_IN: 15m
+      JWT_REFRESH_EXPIRES_IN: 7d
+      MAIL_HOST: localhost
+      MAIL_PORT: '1025'
+      MAIL_USER: test-mail-user
+      MAIL_PASS: test-mail-placeholder
+      MAIL_FROM: FoodHub Test <noreply@foodhub.local>
+      GOOGLE_CLIENT_ID: test-google-client-id
+      GOOGLE_CLIENT_SECRET: test-google-placeholder
+      GOOGLE_CALLBACK_URL: http://localhost:3001/api/auth/google/callback
+      CLOUDINARY_CLOUD_NAME: test-cloud-name
+      CLOUDINARY_API_KEY: test-cloud-key
+      CLOUDINARY_API_SECRET: test-cloud-placeholder
+      CLOUDINARY_FOLDER: foodhub-test
+      PAYMENT_CALLBACK_BASE_URL: http://localhost:3001
+      MOMO_PARTNER_CODE: TEST_MOMO_PARTNER
+      MOMO_ACCESS_KEY: test-momo-access
+      MOMO_SECRET_KEY: test-momo-placeholder
+      MOMO_ENDPOINT: http://127.0.0.1:9999/momo
+      SEPAY_MERCHANT_ID: TEST_SEPAY_MERCHANT
+      SEPAY_SECRET_KEY: test-sepay-placeholder
+      SEPAY_CHECKOUT_URL: http://127.0.0.1:9999/sepay/checkout
+      SEPAY_API_URL: http://127.0.0.1:9999/sepay/api
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma Client
+        run: npx prisma generate
+
+      - name: Push schema to test database
+        run: npx prisma db push --skip-generate
+
+      - name: Run integration tests
+        run: npm run test:int
 
   security:
     name: Security & Secret Scan
