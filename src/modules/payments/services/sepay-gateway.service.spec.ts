@@ -78,6 +78,29 @@ describe('SepayGatewayService', () => {
     ).rejects.toThrow('timeout');
   });
 
+  it('logs the response body once when HTTP 200 lacks pay_url (#87)', async () => {
+    const service = new SepayGatewayService(makeConfigService());
+    const errorLogSpy = jest.spyOn(
+      (service as unknown as { logger: { error: (msg: string) => void } }).logger,
+      'error',
+    );
+    const bodyText = JSON.stringify({ message: 'missing checkout link' });
+    const textFn = jest.fn().mockResolvedValue(bodyText);
+
+    global.fetch = jest.fn().mockResolvedValueOnce({
+      status: 200,
+      ok: true,
+      headers: new Headers(),
+      text: textFn,
+    });
+
+    await expect(
+      service.createPayment({ transactionCode: 'SP005', amount: 10000, orderInfo: 'Test' }),
+    ).rejects.toThrow(BadGatewayException);
+    expect(textFn).toHaveBeenCalledTimes(1);
+    expect(errorLogSpy).toHaveBeenCalledWith(expect.stringContaining('missing checkout link'));
+  });
+
   it('verifies SePay IPN secret header and payload fields', () => {
     const service = new SepayGatewayService(makeConfigService());
 
