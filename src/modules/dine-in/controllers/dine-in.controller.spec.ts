@@ -83,6 +83,13 @@ describe('DineInController (HTTP)', () => {
       .set('Authorization', 'Bearer staff')
       .send({ paymentMethod: 'CASH', discountAmount: -1 })
       .expect(400);
+
+    // Regression #86: unsupported paymentMethod values must fail DTO validation
+    await request(httpServer())
+      .post(`/dine-in/invoices/${validInvoiceUuid}/checkout`)
+      .set('Authorization', 'Bearer staff')
+      .send({ paymentMethod: 'BITCOIN' })
+      .expect(400);
   });
 
   it('enforces 401 unauthenticated and 403 forbidden role/branch on invoice routes', async () => {
