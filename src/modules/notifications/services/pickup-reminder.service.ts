@@ -1,6 +1,6 @@
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PickupOrderStatus } from '@prisma/client';
+import { PickupOrderStatus, Prisma } from '@prisma/client';
 import type Redis from 'ioredis';
 import { MailService } from 'src/mail/mail.service';
 import {
@@ -119,7 +119,28 @@ export class PickupReminderService implements OnModuleInit, OnModuleDestroy {
     const tomorrowDate = toDateOnly(addDaysToDateString(nowLocal.date, 1));
     const yesterdayDate = toDateOnly(addDaysToDateString(nowLocal.date, -1));
 
-    // 1. Nhắc lịch trước 30 phút giờ hẹn đến lấy
+    const reminded = await this.processUpcomingReminders(
+      nowLocal,
+      todayDate,
+      tomorrowDate,
+      reminderMinutes,
+    );
+    const overdueAlerted = await this.processOverduePickupOrders(
+      nowLocal,
+      yesterdayDate,
+      todayDate,
+      overdueMinutes,
+    );
+
+    return { reminded, overdueAlerted };
+  }
+
+  private async processUpcomingReminders(
+    nowLocal: ReturnType<typeof getLocalNow>,
+    todayDate: Date,
+    tomorrowDate: Date,
+    reminderMinutes: number,
+  ): Promise<number> {
     const reminderCandidates = await this.prisma.pickupOrder.findMany({
       where: {
         status: {
@@ -161,46 +182,67 @@ export class PickupReminderService implements OnModuleInit, OnModuleDestroy {
       if (claimed.count !== 1) continue;
 
       reminded += 1;
+      this.dispatchReminderNotifications(order);
+    }
 
-      if (order.userId) {
-        this.notificationsService.onPickupOrderReminder(order).catch((err) => {
+    return reminded;
+  }
+
+  private dispatchReminderNotifications(
+    order: Prisma.PickupOrderGetPayload<{
+      include: {
+        branch: true;
+        items: { include: { menuItem: true } };
+        user: { select: { email: true; fullName: true; notificationPreferences: true } };
+      };
+    }>,
+  ): void {
+    if (order.userId) {
+      this.notificationsService.onPickupOrderReminder(order).catch((err) => {
           this.logger.error(
             `[PickupReminder] Gửi thông báo chuông thất bại (${order.orderCode}):`,
             err,
           );
         });
-      }
-
-      const recipientEmail = order.customerEmail || order.user?.email;
-      const emailAllowed =
-        order.userId && order.user
-          ? mergeNotificationPreferences(order.user.notificationPreferences).email.pickup
-          : true;
-      if (recipientEmail && emailAllowed) {
-        const dateStr = toDateString(order.pickupDate);
-        this.mailService
-          .sendPickupOrderReminderEmail(recipientEmail, {
-            customerName: order.customerName,
-            orderCode: order.orderCode,
-            branchName: order.branch?.name || 'FoodHub Restaurant',
-            branchAddress:
-              order.branch?.streetAddress || order.branch?.address || null,
-            branchPhone: order.branch?.phone || null,
-            pickupDate: dateStr,
-            pickupTime: order.pickupTime,
-            totalAmount: Number(order.totalAmount),
-            itemCount: order.items?.length || 0,
-          })
-          .catch((err) => {
-            this.logger.error(
-              `[PickupReminder] Gửi email nhắc lấy món thất bại (${order.orderCode}):`,
-              err,
-            );
-          });
-      }
     }
 
-    // 2. Cảnh báo đơn READY quá 30 phút chưa có khách tới nhận
+    const recipientEmail = order.customerEmail || order.user?.email;
+    const emailAllowed =
+      order.userId && order.user
+        ? mergeNotificationPreferences(order.user.notificationPreferences).email.pickup
+        : true;
+    if (!recipientEmail || !emailAllowed) {
+      return;
+    }
+
+    const dateStr = toDateString(order.pickupDate);
+    this.mailService
+      .sendPickupOrderReminderEmail(recipientEmail, {
+        customerName: order.customerName,
+        orderCode: order.orderCode,
+        branchName: order.branch?.name || 'FoodHub Restaurant',
+        branchAddress:
+          order.branch?.streetAddress || order.branch?.address || null,
+        branchPhone: order.branch?.phone || null,
+        pickupDate: dateStr,
+        pickupTime: order.pickupTime,
+        totalAmount: Number(order.totalAmount),
+        itemCount: order.items?.length || 0,
+      })
+      .catch((err) => {
+        this.logger.error(
+          `[PickupReminder] Gửi email nhắc lấy món thất bại (${order.orderCode}):`,
+          err,
+        );
+      });
+  }
+
+  private async processOverduePickupOrders(
+    nowLocal: ReturnType<typeof getLocalNow>,
+    yesterdayDate: Date,
+    todayDate: Date,
+    overdueMinutes: number,
+  ): Promise<number> {
     const overdueCandidates = await this.prisma.pickupOrder.findMany({
       where: {
         status: PickupOrderStatus.READY,
@@ -244,6 +286,6 @@ export class PickupReminderService implements OnModuleInit, OnModuleDestroy {
       });
     }
 
-    return { reminded, overdueAlerted };
+    return overdueAlerted;
   }
 }

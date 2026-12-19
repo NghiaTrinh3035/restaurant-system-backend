@@ -24,7 +24,7 @@ export class DailyOperatingHourDto {
   @ApiProperty({ description: 'Giờ mở cửa định dạng HH:mm', example: '08:00' })
   @IsString()
   @IsNotEmpty()
-  @Matches(/^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/, {
+  @Matches(/^([0-1]?\d|2[0-3]):[0-5]\d$/, {
     message: 'openTime phải theo định dạng HH:mm (ví dụ: 08:00)',
   })
   openTime: string;
@@ -32,7 +32,7 @@ export class DailyOperatingHourDto {
   @ApiProperty({ description: 'Giờ đóng cửa định dạng HH:mm', example: '22:30' })
   @IsString()
   @IsNotEmpty()
-  @Matches(/^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/, {
+  @Matches(/^([0-1]?\d|2[0-3]):[0-5]\d$/, {
     message: 'closeTime phải theo định dạng HH:mm (ví dụ: 22:30)',
   })
   closeTime: string;
@@ -46,7 +46,7 @@ export class UpdateBranchOperatingHoursDto {
   @ApiPropertyOptional({ description: 'Giờ mở cửa mặc định (HH:mm)', example: '08:00' })
   @IsOptional()
   @IsString()
-  @Matches(/^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/, {
+  @Matches(/^([0-1]?\d|2[0-3]):[0-5]\d$/, {
     message: 'openingTime phải theo định dạng HH:mm',
   })
   openingTime?: string;
@@ -54,7 +54,7 @@ export class UpdateBranchOperatingHoursDto {
   @ApiPropertyOptional({ description: 'Giờ đóng cửa mặc định (HH:mm)', example: '22:00' })
   @IsOptional()
   @IsString()
-  @Matches(/^([0-1]?[0-9]|2[0-3]):[0-5][0-9]$/, {
+  @Matches(/^([0-1]?\d|2[0-3]):[0-5]\d$/, {
     message: 'closingTime phải theo định dạng HH:mm',
   })
   closingTime?: string;

@@ -245,6 +245,79 @@ export class StatisticsService {
     };
   }
 
+  private applyRevenueEntry(
+    state: {
+      dineInRevenue: number;
+      pickupRevenue: number;
+      depositRevenue: number;
+      totalOrders: number;
+      timelineMap: Map<string, IRevenueTimelinePoint>;
+      branchMap: Map<string, { branchName: string; revenue: number; orderCount: number }>;
+      window: DateWindow;
+      includeBreakdown: boolean;
+    },
+    params: {
+      eventDate: Date;
+      branchId: string;
+      branchName: string;
+      amount: number;
+      channel: 'dineIn' | 'pickup' | 'deposit';
+      countOrder: boolean;
+    },
+  ): void {
+    if (params.amount <= 0) return;
+
+    if (params.channel === 'dineIn') state.dineInRevenue += params.amount;
+    else if (params.channel === 'pickup') state.pickupRevenue += params.amount;
+    else state.depositRevenue += params.amount;
+
+    if (params.countOrder) state.totalOrders += 1;
+    if (!state.includeBreakdown) return;
+
+    this.applyTimelineBreakdown(state.timelineMap, state.window.groupBy, params);
+    this.applyBranchBreakdown(state.branchMap, params);
+  }
+
+  private applyTimelineBreakdown(
+    timelineMap: Map<string, IRevenueTimelinePoint>,
+    groupBy: DateWindow['groupBy'],
+    params: {
+      eventDate: Date;
+      amount: number;
+      channel: 'dineIn' | 'pickup' | 'deposit';
+      countOrder: boolean;
+    },
+  ): void {
+    const vnDate = getLocalNow(params.eventDate).date;
+    const periodKey = groupBy === 'month' ? vnDate.slice(0, 7) : vnDate;
+    const bucket = timelineMap.get(periodKey);
+    if (!bucket) return;
+
+    bucket.totalRevenue += params.amount;
+    if (params.channel === 'dineIn') bucket.dineInRevenue += params.amount;
+    else if (params.channel === 'pickup') bucket.pickupRevenue += params.amount;
+    else bucket.depositRevenue += params.amount;
+    if (params.countOrder) bucket.orderCount += 1;
+  }
+
+  private applyBranchBreakdown(
+    branchMap: Map<string, { branchName: string; revenue: number; orderCount: number }>,
+    params: { branchId: string; branchName: string; amount: number; countOrder: boolean },
+  ): void {
+    const existingBranch = branchMap.get(params.branchId);
+    if (existingBranch) {
+      existingBranch.revenue += params.amount;
+      if (params.countOrder) existingBranch.orderCount += 1;
+      return;
+    }
+
+    branchMap.set(params.branchId, {
+      branchName: params.branchName,
+      revenue: params.amount,
+      orderCount: params.countOrder ? 1 : 0,
+    });
+  }
+
   private async aggregateWindowRevenue(
     startUtc: Date,
     endUtc: Date,
@@ -345,63 +418,24 @@ export class StatisticsService {
       }),
     ]);
 
-    const timelineMap = includeBreakdown
-      ? this.initTimelineMap(window.fromDate, window.toDate, window.groupBy)
-      : new Map<string, IRevenueTimelinePoint>();
-    const branchMap = new Map<string, { branchName: string; revenue: number; orderCount: number }>();
+    const state = {
+      dineInRevenue: 0,
+      pickupRevenue: 0,
+      depositRevenue: 0,
+      totalOrders: 0,
+      timelineMap: includeBreakdown
+        ? this.initTimelineMap(window.fromDate, window.toDate, window.groupBy)
+        : new Map<string, IRevenueTimelinePoint>(),
+      branchMap: new Map<string, { branchName: string; revenue: number; orderCount: number }>(),
+      window,
+      includeBreakdown,
+    };
     const methodMap = new Map<RevenuePaymentMethod, { amount: number; count: number }>([
       ['CASH', { amount: 0, count: 0 }],
       ['MOMO', { amount: 0, count: 0 }],
       ['SEPAY', { amount: 0, count: 0 }],
       ['OTHER', { amount: 0, count: 0 }],
     ]);
-
-    let dineInRevenue = 0;
-    let pickupRevenue = 0;
-    let depositRevenue = 0;
-    let totalOrders = 0;
-
-    const recordEntry = (params: {
-      eventDate: Date;
-      branchId: string;
-      branchName: string;
-      amount: number;
-      channel: 'dineIn' | 'pickup' | 'deposit';
-      countOrder: boolean;
-    }) => {
-      if (params.amount <= 0) return;
-
-      if (params.channel === 'dineIn') dineInRevenue += params.amount;
-      else if (params.channel === 'pickup') pickupRevenue += params.amount;
-      else depositRevenue += params.amount;
-
-      if (params.countOrder) totalOrders += 1;
-
-      if (!includeBreakdown) return;
-
-      const vnDate = getLocalNow(params.eventDate).date;
-      const periodKey = window.groupBy === 'month' ? vnDate.slice(0, 7) : vnDate;
-      const bucket = timelineMap.get(periodKey);
-      if (bucket) {
-        bucket.totalRevenue += params.amount;
-        if (params.channel === 'dineIn') bucket.dineInRevenue += params.amount;
-        else if (params.channel === 'pickup') bucket.pickupRevenue += params.amount;
-        else bucket.depositRevenue += params.amount;
-        if (params.countOrder) bucket.orderCount += 1;
-      }
-
-      const existingBranch = branchMap.get(params.branchId);
-      if (existingBranch) {
-        existingBranch.revenue += params.amount;
-        if (params.countOrder) existingBranch.orderCount += 1;
-      } else {
-        branchMap.set(params.branchId, {
-          branchName: params.branchName,
-          revenue: params.amount,
-          orderCount: params.countOrder ? 1 : 0,
-        });
-      }
-    };
 
     const addMethodAmount = (method: RevenuePaymentMethod, amount: number) => {
       if (!includeBreakdown || amount <= 0) return;
@@ -410,91 +444,12 @@ export class StatisticsService {
       entry.count += 1;
     };
 
-    // 1. Hóa đơn tại bàn đã thanh toán (tách cọc theo cổng thanh toán để không tính trùng)
-    for (const inv of paidInvoices) {
-      const amount = Number(inv.finalAmount);
-      const eventDate = inv.closedAt ?? inv.createdAt;
-      recordEntry({
-        eventDate,
-        branchId: inv.branch.id,
-        branchName: inv.branch.name,
-        amount,
-        channel: 'dineIn',
-        countOrder: true,
-      });
+    this.accumulatePaidInvoices(paidInvoices, state, addMethodAmount);
+    this.accumulateUninvoicedDeposits(uninvoicedTx, state, addMethodAmount);
+    this.accumulatePickupOrders(pickupOrders, startUtc, endUtc, state, addMethodAmount);
 
-      let coveredByGateway = 0;
-      const linkedPayments = inv.reservation?.payments ?? [];
-      for (const tx of linkedPayments) {
-        const txAmount = Math.min(Number(tx.amount), Math.max(0, amount - coveredByGateway));
-        if (txAmount > 0) {
-          addMethodAmount(normalizePaymentMethod(tx.provider), txAmount);
-          coveredByGateway += txAmount;
-        }
-      }
-      const remaining = Math.max(0, amount - coveredByGateway);
-      if (remaining > 0) {
-        addMethodAmount(normalizePaymentMethod(inv.paymentMethod), remaining);
-      }
-    }
-
-    // 2. Tiền cọc đặt bàn chưa gắn hóa đơn PAID
-    for (const tx of uninvoicedTx) {
-      if (!tx.reservation) continue;
-      const amount = Number(tx.amount);
-      const eventDate = tx.paidAt ?? tx.createdAt;
-      recordEntry({
-        eventDate,
-        branchId: tx.reservation.branch.id,
-        branchName: tx.reservation.branch.name,
-        amount,
-        channel: 'deposit',
-        countOrder: true,
-      });
-      addMethodAmount(normalizePaymentMethod(tx.provider), amount);
-    }
-
-    // 3. Đơn mang về: ưu tiên giao dịch thanh toán thành công, nếu không có thì lấy totalAmount của đơn COMPLETED
-    for (const order of pickupOrders) {
-      const successTxs = order.payments.filter((tx) => {
-        const d = tx.paidAt ?? tx.createdAt;
-        return d >= startUtc && d <= endUtc;
-      });
-
-      if (successTxs.length > 0) {
-        let countedOrder = false;
-        for (const tx of successTxs) {
-          const amount = Number(tx.amount);
-          recordEntry({
-            eventDate: tx.paidAt ?? tx.createdAt,
-            branchId: order.branch.id,
-            branchName: order.branch.name,
-            amount,
-            channel: 'pickup',
-            countOrder: !countedOrder,
-          });
-          countedOrder = true;
-          addMethodAmount(normalizePaymentMethod(tx.provider), amount);
-        }
-      } else if (
-        order.status === PickupOrderStatus.COMPLETED &&
-        order.payments.length === 0 &&
-        order.updatedAt >= startUtc &&
-        order.updatedAt <= endUtc
-      ) {
-        const amount = Number(order.totalAmount);
-        recordEntry({
-          eventDate: order.updatedAt,
-          branchId: order.branch.id,
-          branchName: order.branch.name,
-          amount,
-          channel: 'pickup',
-          countOrder: true,
-        });
-        addMethodAmount('CASH', amount);
-      }
-    }
-
+    const { dineInRevenue, pickupRevenue, depositRevenue, totalOrders, timelineMap, branchMap } =
+      state;
     const totalRevenue = dineInRevenue + pickupRevenue + depositRevenue;
     const byBranch: IBranchRevenueItem[] = Array.from(branchMap.entries())
       .map(([id, item]) => ({
@@ -521,6 +476,130 @@ export class StatisticsService {
       byBranch,
       byPaymentMethod,
     };
+  }
+
+  private accumulatePaidInvoices(
+    paidInvoices: Array<{
+      finalAmount: unknown;
+      paymentMethod: string | null;
+      closedAt: Date | null;
+      createdAt: Date;
+      branch: { id: string; name: string };
+      reservation: { payments: Array<{ amount: unknown; provider: string }> } | null;
+    }>,
+    state: Parameters<StatisticsService['applyRevenueEntry']>[0],
+    addMethodAmount: (method: RevenuePaymentMethod, amount: number) => void,
+  ): void {
+    for (const inv of paidInvoices) {
+      const amount = Number(inv.finalAmount);
+      this.applyRevenueEntry(state, {
+        eventDate: inv.closedAt ?? inv.createdAt,
+        branchId: inv.branch.id,
+        branchName: inv.branch.name,
+        amount,
+        channel: 'dineIn',
+        countOrder: true,
+      });
+
+      let coveredByGateway = 0;
+      const linkedPayments = inv.reservation?.payments ?? [];
+      for (const tx of linkedPayments) {
+        const txAmount = Math.min(Number(tx.amount), Math.max(0, amount - coveredByGateway));
+        if (txAmount > 0) {
+          addMethodAmount(normalizePaymentMethod(tx.provider), txAmount);
+          coveredByGateway += txAmount;
+        }
+      }
+      const remaining = Math.max(0, amount - coveredByGateway);
+      if (remaining > 0) {
+        addMethodAmount(normalizePaymentMethod(inv.paymentMethod), remaining);
+      }
+    }
+  }
+
+  private accumulateUninvoicedDeposits(
+    uninvoicedTx: Array<{
+      amount: unknown;
+      provider: string;
+      paidAt: Date | null;
+      createdAt: Date;
+      reservation: { branch: { id: string; name: string } } | null;
+    }>,
+    state: Parameters<StatisticsService['applyRevenueEntry']>[0],
+    addMethodAmount: (method: RevenuePaymentMethod, amount: number) => void,
+  ): void {
+    for (const tx of uninvoicedTx) {
+      if (!tx.reservation) continue;
+      const amount = Number(tx.amount);
+      this.applyRevenueEntry(state, {
+        eventDate: tx.paidAt ?? tx.createdAt,
+        branchId: tx.reservation.branch.id,
+        branchName: tx.reservation.branch.name,
+        amount,
+        channel: 'deposit',
+        countOrder: true,
+      });
+      addMethodAmount(normalizePaymentMethod(tx.provider), amount);
+    }
+  }
+
+  private accumulatePickupOrders(
+    pickupOrders: Array<{
+      totalAmount: unknown;
+      status: PickupOrderStatus;
+      updatedAt: Date;
+      branch: { id: string; name: string };
+      payments: Array<{
+        amount: unknown;
+        provider: string;
+        paidAt: Date | null;
+        createdAt: Date;
+      }>;
+    }>,
+    startUtc: Date,
+    endUtc: Date,
+    state: Parameters<StatisticsService['applyRevenueEntry']>[0],
+    addMethodAmount: (method: RevenuePaymentMethod, amount: number) => void,
+  ): void {
+    for (const order of pickupOrders) {
+      const successTxs = order.payments.filter((tx) => {
+        const d = tx.paidAt ?? tx.createdAt;
+        return d >= startUtc && d <= endUtc;
+      });
+
+      if (successTxs.length > 0) {
+        let countedOrder = false;
+        for (const tx of successTxs) {
+          const amount = Number(tx.amount);
+          this.applyRevenueEntry(state, {
+            eventDate: tx.paidAt ?? tx.createdAt,
+            branchId: order.branch.id,
+            branchName: order.branch.name,
+            amount,
+            channel: 'pickup',
+            countOrder: !countedOrder,
+          });
+          countedOrder = true;
+          addMethodAmount(normalizePaymentMethod(tx.provider), amount);
+        }
+      } else if (
+        order.status === PickupOrderStatus.COMPLETED &&
+        order.payments.length === 0 &&
+        order.updatedAt >= startUtc &&
+        order.updatedAt <= endUtc
+      ) {
+        const amount = Number(order.totalAmount);
+        this.applyRevenueEntry(state, {
+          eventDate: order.updatedAt,
+          branchId: order.branch.id,
+          branchName: order.branch.name,
+          amount,
+          channel: 'pickup',
+          countOrder: true,
+        });
+        addMethodAmount('CASH', amount);
+      }
+    }
   }
 
   private initTimelineMap(

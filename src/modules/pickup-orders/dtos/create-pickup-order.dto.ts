@@ -60,7 +60,7 @@ export class CreatePickupOrderDto {
   customerName: string;
 
   @ApiProperty({ description: 'Số điện thoại người nhận', example: '0912345678' })
-  @Matches(/^(0|\+84)[0-9]{9,10}$/, { message: 'Số điện thoại không hợp lệ' })
+  @Matches(/^(0|\+84)\d{9,10}$/, { message: 'Số điện thoại không hợp lệ' })
   @IsNotEmpty()
   customerPhone: string;
 

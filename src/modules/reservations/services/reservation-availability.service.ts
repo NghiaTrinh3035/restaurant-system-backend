@@ -166,6 +166,17 @@ export class ReservationAvailabilityService {
    * - Bàn đã gán cho đơn trùng giờ bị loại.
    * - Mỗi đơn trùng giờ chưa gán bàn (nhà hàng tự xếp) chiếm 1 bàn có thể dùng cho nhóm này.
    */
+  private findSmallestFittingTableIndex(pool: BranchTable[], neededGuests: number): number {
+    let bestIdx = -1;
+    for (let i = 0; i < pool.length; i++) {
+      const capacity = pool[i].tableType.capacity;
+      if (capacity >= neededGuests && (bestIdx === -1 || capacity < pool[bestIdx].tableType.capacity)) {
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
   private consumeTablesForGroup(
     pool: BranchTable[],
     neededGuests: number,
@@ -174,15 +185,7 @@ export class ReservationAvailabilityService {
     if (pool.length === 0) return false;
 
     if (allowSingleOversized) {
-      let bestIdx = -1;
-      for (let i = 0; i < pool.length; i++) {
-        if (
-          pool[i].tableType.capacity >= neededGuests &&
-          (bestIdx === -1 || pool[i].tableType.capacity < pool[bestIdx].tableType.capacity)
-        ) {
-          bestIdx = i;
-        }
-      }
+      const bestIdx = this.findSmallestFittingTableIndex(pool, neededGuests);
       if (bestIdx !== -1) {
         pool.splice(bestIdx, 1);
         return true;

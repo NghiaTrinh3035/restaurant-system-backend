@@ -14,7 +14,6 @@ import {
   PickupOrderStatus,
   Prisma,
   ReservationStatus,
-  RestaurantTableStatus,
 } from '@prisma/client';
 import type Redis from 'ioredis';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
@@ -23,11 +22,6 @@ import { MailService } from 'src/mail/mail.service';
 import { NotificationsService } from 'src/modules/notifications/services/notifications.service';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { REDIS_CLIENT } from 'src/redis/redis.module';
-import {
-  RESERVATION_LIST_INCLUDE,
-  buildReservationConfirmedMailPayload,
-  closeReservationInvoicesInTx,
-} from 'src/modules/reservations/helpers/reservation-bill.helper';
 import { getReservationTableIds } from 'src/modules/reservations/helpers/reservation.helper';
 import { TableLockService } from 'src/modules/tables/services/table-lock.service';
 import { CreatePaymentDto } from '../dto/create-payment.dto';
@@ -47,8 +41,13 @@ import {
   assertPaymentOwnership,
   formatTransactionWithTarget,
   resolvePaymentTarget,
-  sendReservationSettlementInvoiceEmail,
 } from '../helpers/payment-target.helper';
+import {
+  applyPaymentDomainUpdatesInTx,
+  dispatchPaymentCallbackSideEffects,
+  resolveProviderCodePrefix,
+  resolveTargetPaymentStatus,
+} from '../helpers/payment-callback.helper';
 import { MomoCallbackRawPayload, MomoGatewayService } from './momo-gateway.service';
 import { SepayGatewayService, SepayIpnPayload } from './sepay-gateway.service';
 
@@ -85,7 +84,7 @@ export class PaymentsService {
     rawClientIp?: string,
   ) {
     const clientIp = normalizeClientIp(rawClientIp);
-    const prefix = dto.provider === PaymentProvider.MOMO ? 'MM' : dto.provider === PaymentProvider.SEPAY ? 'SP' : 'PAY';
+    const prefix = resolveProviderCodePrefix(dto.provider);
     const transactionCode = generateTransactionCode(prefix);
     const expiresAt = new Date(Date.now() + PAYMENT_EXPIRY_MINUTES * 60 * 1000);
 
@@ -240,68 +239,84 @@ export class PaymentsService {
 
   async verifyReturn(provider: PaymentProvider, rawQuery: Record<string, unknown>) {
     if (provider === PaymentProvider.MOMO) {
-      const verified = this.momoGateway.verifyCallback(rawQuery);
-
-      if (!verified.isValidSignature) {
-        throw new BadRequestException('Chữ ký xác thực từ cổng thanh toán không hợp lệ.');
-      }
-
-      const outcome = await this.processGatewayVerification({
-        transactionCode: verified.transactionCode,
-        amount: verified.amount,
-        isSuccess: verified.isSuccess,
-        gatewayTransId: verified.gatewayTransId,
-        responseCode: verified.responseCode,
-        rawPayload: rawQuery,
-      });
-
-      if (outcome === 'NOT_FOUND') {
-        throw new NotFoundException('Không tìm thấy giao dịch thanh toán.');
-      }
-      if (outcome === 'AMOUNT_MISMATCH') {
-        throw new BadRequestException('Số tiền thanh toán không khớp với dữ liệu hệ thống.');
-      }
-
-      return this.fetchTransactionDetails(verified.transactionCode);
+      return this.verifyMomoReturn(rawQuery);
     }
 
     if (provider === PaymentProvider.SEPAY) {
-      const code = rawQuery.order_invoice_number ?? rawQuery.transactionCode;
-      const transactionCode = typeof code === 'string' ? code : '';
-      if (!transactionCode) {
-        throw new BadRequestException('Thiếu mã giao dịch thanh toán.');
-      }
-
-      const current = await this.fetchTransactionDetails(transactionCode);
-      if (current.status === PaymentStatus.PENDING) {
-        const orderDetail = await this.sepayGateway.fetchOrderStatus(transactionCode);
-        if (orderDetail?.found) {
-          const isPaid =
-            orderDetail.orderStatus === 'CAPTURED' &&
-            (orderDetail.transactionStatus === 'APPROVED' || orderDetail.transactionStatus === '');
-          const isCancelled =
-            orderDetail.orderStatus === 'CANCELLED' || orderDetail.orderStatus === 'FAILED';
-
-          if (isPaid || isCancelled) {
-            const outcome = await this.processGatewayVerification({
-              transactionCode,
-              amount: orderDetail.amount,
-              isSuccess: isPaid,
-              gatewayTransId: orderDetail.gatewayTransId,
-              responseCode: orderDetail.orderStatus,
-              rawPayload: orderDetail.rawPayload,
-            });
-            if (outcome === 'AMOUNT_MISMATCH') {
-              throw new BadRequestException('Số tiền thanh toán không khớp với dữ liệu hệ thống.');
-            }
-          }
-        }
-      }
-
-      return this.fetchTransactionDetails(transactionCode);
+      return this.verifySepayReturn(rawQuery);
     }
 
     throw new BadRequestException('Cổng thanh toán không được hỗ trợ.');
+  }
+
+  private async verifyMomoReturn(rawQuery: Record<string, unknown>) {
+    const verified = this.momoGateway.verifyCallback(rawQuery);
+
+    if (!verified.isValidSignature) {
+      throw new BadRequestException('Chữ ký xác thực từ cổng thanh toán không hợp lệ.');
+    }
+
+    const outcome = await this.processGatewayVerification({
+      transactionCode: verified.transactionCode,
+      amount: verified.amount,
+      isSuccess: verified.isSuccess,
+      gatewayTransId: verified.gatewayTransId,
+      responseCode: verified.responseCode,
+      rawPayload: rawQuery,
+    });
+
+    if (outcome === 'NOT_FOUND') {
+      throw new NotFoundException('Không tìm thấy giao dịch thanh toán.');
+    }
+    if (outcome === 'AMOUNT_MISMATCH') {
+      throw new BadRequestException('Số tiền thanh toán không khớp với dữ liệu hệ thống.');
+    }
+
+    return this.fetchTransactionDetails(verified.transactionCode);
+  }
+
+  private async verifySepayReturn(rawQuery: Record<string, unknown>) {
+    const code = rawQuery.order_invoice_number ?? rawQuery.transactionCode;
+    const transactionCode = typeof code === 'string' ? code : '';
+    if (!transactionCode) {
+      throw new BadRequestException('Thiếu mã giao dịch thanh toán.');
+    }
+
+    const current = await this.fetchTransactionDetails(transactionCode);
+    if (current.status === PaymentStatus.PENDING) {
+      await this.syncPendingSepayReturnStatus(transactionCode);
+    }
+
+    return this.fetchTransactionDetails(transactionCode);
+  }
+
+  private async syncPendingSepayReturnStatus(transactionCode: string): Promise<void> {
+    const orderDetail = await this.sepayGateway.fetchOrderStatus(transactionCode);
+    if (!orderDetail?.found) {
+      return;
+    }
+
+    const isPaid =
+      orderDetail.orderStatus === 'CAPTURED' &&
+      (orderDetail.transactionStatus === 'APPROVED' || orderDetail.transactionStatus === '');
+    const isCancelled =
+      orderDetail.orderStatus === 'CANCELLED' || orderDetail.orderStatus === 'FAILED';
+
+    if (!isPaid && !isCancelled) {
+      return;
+    }
+
+    const outcome = await this.processGatewayVerification({
+      transactionCode,
+      amount: orderDetail.amount,
+      isSuccess: isPaid,
+      gatewayTransId: orderDetail.gatewayTransId,
+      responseCode: orderDetail.orderStatus,
+      rawPayload: orderDetail.rawPayload,
+    });
+    if (outcome === 'AMOUNT_MISMATCH') {
+      throw new BadRequestException('Số tiền thanh toán không khớp với dữ liệu hệ thống.');
+    }
   }
 
   private async fetchTransactionDetails(transactionCode: string) {
@@ -580,10 +595,6 @@ export class PaymentsService {
         return 'AMOUNT_MISMATCH';
       }
 
-      if (txRecord.status === PaymentStatus.SUCCESS) {
-        return 'ALREADY_CONFIRMED';
-      }
-
       if (txRecord.status !== PaymentStatus.PENDING) {
         return 'ALREADY_CONFIRMED';
       }
@@ -601,14 +612,9 @@ export class PaymentsService {
 
       const wasAwaitingPayment = txRecord.reservation?.status === ReservationStatus.AWAITING_PAYMENT;
       const reservationTableIds = txRecord.reservation ? getReservationTableIds(txRecord.reservation) : [];
-
       const normalizedGatewayTransId =
         input.gatewayTransId && input.gatewayTransId !== '0' ? input.gatewayTransId : null;
-      const targetStatus = shouldAutoRefund
-        ? PaymentStatus.REFUNDED
-        : input.isSuccess
-          ? PaymentStatus.SUCCESS
-          : PaymentStatus.FAILED;
+      const targetStatus = resolveTargetPaymentStatus(shouldAutoRefund, input.isSuccess);
       const sanitizedPayload = sanitizePayloadForStorage(input.rawPayload) as Prisma.InputJsonValue;
 
       let txResult: {
@@ -620,7 +626,7 @@ export class PaymentsService {
           tableId: string;
           finalAmount: number;
         }>;
-      } = { count: 0, closedInvoices: [] };
+      };
       try {
         txResult = await this.prisma.$transaction(async (tx) => {
           const res = await tx.paymentTransaction.updateMany({
@@ -635,88 +641,16 @@ export class PaymentsService {
             },
           });
 
-          if (res.count === 0) {
-            return { count: 0, closedInvoices: [] };
-          }
-
-          if (shouldAutoRefund) {
+          if (res.count === 0 || shouldAutoRefund) {
             return { count: res.count, closedInvoices: [] };
           }
 
-          if (
-            input.isSuccess &&
-            txRecord.purpose === PaymentPurpose.PICKUP_ORDER &&
-            txRecord.pickupOrderId
-          ) {
-            await tx.pickupOrder.updateMany({
-              where: { id: txRecord.pickupOrderId, status: PickupOrderStatus.PENDING },
-              data: { status: PickupOrderStatus.CONFIRMED },
-            });
-          }
-
-          if (
-            txRecord.purpose === PaymentPurpose.RESERVATION_DEPOSIT &&
-            txRecord.reservationId
-          ) {
-            if (input.isSuccess) {
-              await tx.reservation.updateMany({
-                where: {
-                  id: txRecord.reservationId,
-                  status: { in: [ReservationStatus.AWAITING_PAYMENT, ReservationStatus.PENDING] },
-                },
-                data: { status: ReservationStatus.CONFIRMED },
-              });
-            } else {
-              await tx.reservation.updateMany({
-                where: {
-                  id: txRecord.reservationId,
-                  status: ReservationStatus.AWAITING_PAYMENT,
-                },
-                data: {
-                  status: ReservationStatus.CANCELLED,
-                  cancelledReason: 'Thanh toán tiền cọc không thành công hoặc bị hủy.',
-                },
-              });
-            }
-          }
-
-          const closedInvoices: Array<{
-            id: string;
-            invoiceCode: string;
-            branchId: string;
-            tableId: string;
-            finalAmount: number;
-          }> = [];
-
-          if (
-            input.isSuccess &&
-            txRecord.purpose === PaymentPurpose.RESERVATION_SETTLEMENT &&
-            txRecord.reservationId
-          ) {
-            await tx.reservation.updateMany({
-              where: {
-                id: txRecord.reservationId,
-                status: { in: [ReservationStatus.SEATED, ReservationStatus.CONFIRMED] },
-              },
-              data: { status: ReservationStatus.COMPLETED },
-            });
-
-            if (reservationTableIds.length > 0) {
-              await tx.restaurantTable.updateMany({
-                where: { id: { in: reservationTableIds } },
-                data: { status: RestaurantTableStatus.DIRTY },
-              });
-            }
-
-            const closedList = await closeReservationInvoicesInTx(
-              tx,
-              txRecord.reservationId,
-              txRecord.provider,
-              new Date(),
-            );
-            closedInvoices.push(...closedList);
-          }
-
+          const closedInvoices = await applyPaymentDomainUpdatesInTx(
+            tx,
+            txRecord,
+            input.isSuccess,
+            reservationTableIds,
+          );
           return { count: res.count, closedInvoices };
         });
       } catch (err) {
@@ -733,224 +667,26 @@ export class PaymentsService {
         return 'ALREADY_CONFIRMED';
       }
 
-      const branchId = txRecord.pickupOrder?.branchId ?? txRecord.reservation?.branchId;
-      if (branchId) {
-        try {
-          this.tablesGateway.notifyPaymentUpdated(branchId, {
-            transactionCode: txRecord.transactionCode,
-            provider: txRecord.provider,
-            purpose: txRecord.purpose,
-            status: targetStatus,
-            amount: Number(txRecord.amount),
-            pickupOrderId: txRecord.pickupOrderId,
-            reservationId: txRecord.reservationId,
-          });
-
-          if (!shouldAutoRefund && input.isSuccess && txRecord.pickupOrderId) {
-            this.tablesGateway.notifyPickupOrderEvent?.('pickupOrder:statusChanged', {
-              id: txRecord.pickupOrderId,
-              branchId,
-              userId: txRecord.pickupOrder?.userId ?? null,
-              status: PickupOrderStatus.CONFIRMED,
-            });
-
-            this.prisma.pickupOrder
-              .findUnique({
-                where: { id: txRecord.pickupOrderId },
-                include: {
-                  branch: { select: { id: true, name: true } },
-                  items: { include: { menuItem: true } },
-                },
-              })
-              .then((fullPickup) => {
-                if (!fullPickup) return;
-                return Promise.allSettled([
-                  this.notificationsService.onPickupOrderCreated(fullPickup),
-                  this.notificationsService.onPickupOrderStatusChanged(fullPickup, 'PENDING'),
-                ]);
-              })
-              .catch(() => {});
-          }
-
-          if (!input.isSuccess) {
-            const failedUserId =
-              txRecord.pickupOrder?.userId ?? txRecord.reservation?.userId ?? txRecord.userId;
-            if (failedUserId) {
-              this.notificationsService
-                .onPaymentFailed({
-                  userId: failedUserId,
-                  branchId,
-                  transactionCode: txRecord.transactionCode,
-                  amount: Number(txRecord.amount),
-                  targetCode:
-                    txRecord.pickupOrder?.orderCode ??
-                    txRecord.reservation?.reservationCode ??
-                    null,
-                  targetType: txRecord.pickupOrderId ? 'PICKUP' : 'RESERVATION',
-                })
-                .catch(() => {});
-            }
-          }
-
-          if (shouldAutoRefund) {
-            const refundUserId =
-              txRecord.pickupOrder?.userId ?? txRecord.reservation?.userId ?? txRecord.userId;
-            if (refundUserId) {
-              this.notificationsService
-                .onPaymentRefunded({
-                  userId: refundUserId,
-                  branchId,
-                  amount: Number(txRecord.amount),
-                  targetCode:
-                    txRecord.pickupOrder?.orderCode ??
-                    txRecord.reservation?.reservationCode ??
-                    null,
-                  targetType: txRecord.pickupOrderId ? 'PICKUP' : 'RESERVATION',
-                  reason: refundReason,
-                })
-                .catch(() => {});
-            }
-          }
-
-          if (
-            (!input.isSuccess || shouldAutoRefund) &&
-            wasAwaitingPayment &&
-            txRecord.purpose === PaymentPurpose.RESERVATION_DEPOSIT &&
-            txRecord.reservation
-          ) {
-            if (reservationTableIds.length > 0) {
-              const dateStr = txRecord.reservation.reservationDate.toISOString().slice(0, 10);
-              await this.tableLockService.releaseSlotLocksByIds(
-                branchId,
-                reservationTableIds,
-                dateStr,
-                txRecord.reservation.reservationTime,
-              );
-              this.tablesGateway.notifyTablesReleased({
-                branchId,
-                tableIds: reservationTableIds,
-                date: dateStr,
-                time: txRecord.reservation.reservationTime,
-              });
-            }
-          }
-
-          if (!shouldAutoRefund && input.isSuccess && txRecord.reservationId) {
-            const nextStatus =
-              txRecord.purpose === PaymentPurpose.RESERVATION_SETTLEMENT
-                ? ReservationStatus.COMPLETED
-                : ReservationStatus.CONFIRMED;
-
-            if (txRecord.purpose === PaymentPurpose.RESERVATION_DEPOSIT && txRecord.reservation) {
-              const dateStr = txRecord.reservation.reservationDate.toISOString().slice(0, 10);
-              if (reservationTableIds.length > 0) {
-                await this.tableLockService.consumeSlotLocks(
-                  branchId,
-                  reservationTableIds,
-                  dateStr,
-                  txRecord.reservation.reservationTime,
-                  txRecord.reservation.userId,
-                );
-                this.tablesGateway.notifyTablesReserved({
-                  branchId,
-                  tableIds: reservationTableIds,
-                  date: dateStr,
-                  time: txRecord.reservation.reservationTime,
-                });
-              }
-
-              const confirmedRes = await this.prisma.reservation.findUnique({
-                where: { id: txRecord.reservationId },
-                include: {
-                  ...RESERVATION_LIST_INCLUDE,
-                  branch: true,
-                  user: { select: { email: true, fullName: true } },
-                },
-              });
-
-              if (confirmedRes) {
-                if (wasAwaitingPayment) {
-                  this.tablesGateway.notifyReservationCreated(branchId, confirmedRes);
-                  this.notificationsService.onReservationCreated(confirmedRes).catch((err) => {
-                    this.logger.error(
-                      `[Notification] Gửi cảnh báo đặt bàn có cọc cho nhân viên thất bại (${confirmedRes.reservationCode}):`,
-                      err,
-                    );
-                  });
-                } else {
-                  this.tablesGateway.notifyReservationUpdated?.(branchId, confirmedRes);
-                }
-
-                this.notificationsService.onReservationConfirmed(confirmedRes).catch((err) => {
-                  this.logger.error(
-                    `[Notification] Gửi thông báo xác nhận đặt bàn cho khách thất bại (${confirmedRes.reservationCode}):`,
-                    err,
-                  );
-                });
-
-                const recipientEmail = confirmedRes.customerEmail || confirmedRes.user?.email;
-                if (recipientEmail) {
-                  const emailAllowed = await this.notificationsService.isEmailCategoryEnabled(
-                    confirmedRes.userId,
-                    'reservation',
-                  );
-                  if (emailAllowed) {
-                    this.mailService
-                      .sendReservationConfirmedEmail(
-                        recipientEmail,
-                        buildReservationConfirmedMailPayload(confirmedRes),
-                      )
-                      .catch((err) => {
-                        this.logger.error(`[Mail] Gửi email xác nhận đặt bàn thất bại cho ${recipientEmail}:`, err);
-                      });
-                  }
-                }
-              }
-            } else {
-              this.tablesGateway.notifyReservationUpdated?.(branchId, {
-                id: txRecord.reservationId,
-                status: nextStatus,
-                userId: txRecord.reservation?.userId ?? null,
-              });
-            }
-
-            if (txRecord.purpose === PaymentPurpose.RESERVATION_SETTLEMENT) {
-              for (const tableId of reservationTableIds) {
-                this.tablesGateway.notifyTableStatusChanged(branchId, {
-                  tableId,
-                  status: RestaurantTableStatus.DIRTY,
-                });
-              }
-
-              for (const closedInv of txResult.closedInvoices) {
-                this.tablesGateway.notifyTableInvoiceClosed?.(
-                  closedInv.branchId,
-                  closedInv.tableId,
-                  {
-                    invoiceId: closedInv.id,
-                    invoiceCode: closedInv.invoiceCode,
-                    finalAmount: closedInv.finalAmount,
-                  },
-                );
-              }
-
-              sendReservationSettlementInvoiceEmail({
-                prisma: this.prisma,
-                mailService: this.mailService,
-                notificationsService: this.notificationsService,
-                reservationId: txRecord.reservationId,
-                transactionCode: txRecord.transactionCode,
-                provider: txRecord.provider,
-                settlementAmount: Number(txRecord.amount),
-              }).catch((err) => {
-                this.logger.error('[Mail] Gửi email hóa đơn quyết toán thất bại:', err);
-              });
-            }
-          }
-        } catch {
-          // Bỏ qua lỗi phát sóng WebSocket để không ảnh hưởng kết quả thanh toán đã lưu
-        }
-      }
+      await dispatchPaymentCallbackSideEffects(
+        {
+          prisma: this.prisma,
+          tablesGateway: this.tablesGateway,
+          mailService: this.mailService,
+          notificationsService: this.notificationsService,
+          tableLockService: this.tableLockService,
+          logger: this.logger,
+        },
+        {
+          txRecord,
+          targetStatus,
+          isSuccess: input.isSuccess,
+          shouldAutoRefund,
+          refundReason,
+          wasAwaitingPayment,
+          reservationTableIds,
+          closedInvoices: txResult.closedInvoices,
+        },
+      );
 
       return 'OK';
     } finally {

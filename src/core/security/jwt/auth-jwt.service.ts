@@ -158,12 +158,12 @@ export class AuthJwtService {
 
     if (revokedBeforeRaw) {
       const revokedBeforeMs = Number(revokedBeforeRaw);
-      const tokenIssuedAtMs =
-        typeof payload.issuedAtMs === 'number'
-          ? payload.issuedAtMs
-          : typeof payload.iat === 'number'
-            ? payload.iat * 1000
-            : 0;
+      let tokenIssuedAtMs = 0;
+      if (typeof payload.issuedAtMs === 'number') {
+        tokenIssuedAtMs = payload.issuedAtMs;
+      } else if (typeof payload.iat === 'number') {
+        tokenIssuedAtMs = payload.iat * 1000;
+      }
       if (Number.isFinite(revokedBeforeMs) && tokenIssuedAtMs < revokedBeforeMs) {
         return true;
       }

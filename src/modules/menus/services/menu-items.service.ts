@@ -45,9 +45,10 @@ export class MenuItemsService {
           name: dto.name,
           description: dto.description,
           price: new Prisma.Decimal(dto.price),
-          originalPrice: dto.originalPrice !== undefined && dto.originalPrice !== null
-            ? new Prisma.Decimal(dto.originalPrice)
-            : null,
+          originalPrice:
+            typeof dto.originalPrice === 'number'
+              ? new Prisma.Decimal(dto.originalPrice)
+              : null,
           imageUrl: dto.imageUrl,
           isFeatured: dto.isFeatured,
           preparationTime: dto.preparationTime,
@@ -206,7 +207,8 @@ export class MenuItemsService {
     if (dto.description !== undefined) data.description = dto.description;
     if (dto.price !== undefined) data.price = new Prisma.Decimal(dto.price);
     if (dto.originalPrice !== undefined) {
-      data.originalPrice = dto.originalPrice !== null ? new Prisma.Decimal(dto.originalPrice) : null;
+      data.originalPrice =
+        typeof dto.originalPrice === 'number' ? new Prisma.Decimal(dto.originalPrice) : null;
     }
     if (dto.imageUrl !== undefined) data.imageUrl = dto.imageUrl;
     if (dto.isFeatured !== undefined) data.isFeatured = dto.isFeatured;

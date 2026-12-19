@@ -11,7 +11,6 @@ export interface BranchLike {
   openingTime?: string | null;
   closingTime?: string | null;
   operatingHours?: BranchOperatingHourLike[];
-  [key: string]: any;
 }
 
 export function calculateHaversineDistance(
@@ -79,7 +78,6 @@ export function enrichBranchWithStatus<T extends BranchLike>(
 
   if (todayConfig) {
     if (!todayConfig.isOpen) {
-      isOpenNow = false;
       todayHours = 'Đóng cửa hôm nay';
     } else {
       isOpenNow = currentTime >= todayConfig.openTime && currentTime <= todayConfig.closeTime;

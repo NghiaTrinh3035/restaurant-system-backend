@@ -24,42 +24,37 @@ export class TransformInterceptor<T>
     context: ExecutionContext,
     next: CallHandler<T>,
   ): Observable<ApiResponseDto<T>> {
-    const customMessage = this.reflector.get<string>(RESPONSE_MESSAGE, context.getHandler());
+    const customMessage = this.reflector.get<string | undefined>(
+      RESPONSE_MESSAGE,
+      context.getHandler(),
+    );
     const responseMessage = customMessage !== undefined ? customMessage : 'Request successful';
 
-    return next.handle().pipe(
-      map((data: unknown): ApiResponseDto<T> => {
-        if (data && typeof data === 'object') {
-          const record = data as Record<string, unknown>;
-          if ('success' in record && 'message' in record) {
-            return data as ApiResponseDto<T>;
-          }
+    return next.handle().pipe(map((data: unknown) => this.wrapResponse(data, responseMessage)));
+  }
 
-          if ('items' in record && 'meta' in record) {
-            return new ApiResponseDto<T>(
-              true,
-              responseMessage,
-              (record.items !== undefined ? record.items : null) as T | null,
-              record.meta as PaginationMetaDto | null | undefined,
-            );
-          }
+  private wrapResponse(data: unknown, responseMessage: string): ApiResponseDto<T> {
+    if (data && typeof data === 'object') {
+      const record = data as Record<string, unknown>;
+      if ('success' in record && 'message' in record) {
+        return data as ApiResponseDto<T>;
+      }
 
-          if ('data' in record && 'meta' in record) {
-            return new ApiResponseDto<T>(
-              true,
-              responseMessage,
-              (record.data !== undefined ? record.data : null) as T | null,
-              record.meta as PaginationMetaDto | null | undefined,
-            );
-          }
-        }
-
+      if ('meta' in record && ('items' in record || 'data' in record)) {
+        const rawPayload = 'items' in record ? record.items : record.data;
         return new ApiResponseDto<T>(
           true,
           responseMessage,
-          (data !== undefined ? data : null) as T | null,
+          (rawPayload !== undefined ? rawPayload : null) as T | null,
+          record.meta as PaginationMetaDto | null | undefined,
         );
-      }),
+      }
+    }
+
+    return new ApiResponseDto<T>(
+      true,
+      responseMessage,
+      (data !== undefined ? data : null) as T | null,
     );
   }
 }
