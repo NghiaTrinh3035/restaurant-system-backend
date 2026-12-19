@@ -1,26 +1,48 @@
 import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
 import { KitchenItemStatus, PickupOrderStatus, Role } from '@prisma/client';
+import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
+import { TablesGateway } from 'src/gateway/tables.gateway';
+import { NotificationsService } from 'src/modules/notifications/services/notifications.service';
+import { PickupOrdersService } from 'src/modules/pickup-orders/services/pickup-orders.service';
+import { PrismaService } from 'src/prisma/prisma.service';
 import { KitchenService } from './kitchen.service';
+
+const kitchenUser: ICurrentUser = {
+  id: 'k1',
+  email: 'k@test.com',
+  role: Role.KITCHEN,
+  branchId: 'branch-1',
+};
+
+const adminNoBranch: ICurrentUser = {
+  id: 'a1',
+  email: 'a@test.com',
+  role: Role.ADMIN,
+  branchId: null,
+};
 
 describe('KitchenService (KDS Queue, Item Lifecycle & Branch Scope)', () => {
   const mockPrisma = {
-    orderBatch: { findMany: jest.fn() },
+    orderBatch: { findMany: jest.fn(), findUnique: jest.fn() },
     pickupOrder: { findMany: jest.fn() },
-    orderItem: { findUnique: jest.fn(), update: jest.fn() },
+    orderItem: { findUnique: jest.fn(), update: jest.fn(), updateMany: jest.fn() },
   };
   const mockGateway = { notifyKitchenItemStatusChanged: jest.fn() };
-  const mockPickupService = { updateStatus: jest.fn() };
-  const mockNotifications = { onKitchenItemReady: jest.fn().mockResolvedValue(undefined) };
+  const mockPickupService = { updatePickupOrderStatus: jest.fn() };
+  const mockNotifications = {
+    onKitchenItemReady: jest.fn().mockResolvedValue(undefined),
+    onKitchenItemCancelled: jest.fn().mockResolvedValue(undefined),
+  };
 
   let service: KitchenService;
 
   beforeEach(() => {
     jest.clearAllMocks();
     service = new KitchenService(
-      mockPrisma as never,
-      mockGateway as never,
-      mockPickupService as never,
-      mockNotifications as never,
+      mockPrisma as unknown as PrismaService,
+      mockGateway as unknown as TablesGateway,
+      mockPickupService as unknown as PickupOrdersService,
+      mockNotifications as unknown as NotificationsService,
     );
   });
 
@@ -42,10 +64,7 @@ describe('KitchenService (KDS Queue, Item Lifecycle & Branch Scope)', () => {
       },
     ]);
 
-    const res = await service.getKitchenQueue(
-      { branchId: 'branch-other' },
-      { id: 'k1', email: 'k@test.com', role: Role.KITCHEN, branchId: 'branch-1' },
-    );
+    const res = await service.getKitchenQueue({ branchId: 'branch-other' }, kitchenUser);
 
     expect(res.branchId).toBe('branch-1');
     expect(res.summary).toEqual({
@@ -54,6 +73,8 @@ describe('KitchenService (KDS Queue, Item Lifecycle & Branch Scope)', () => {
       readyCount: 2,
       totalActive: 4,
     });
+
+    await expect(service.getKitchenQueue({}, adminNoBranch)).rejects.toThrow(BadRequestException);
   });
 
   it('throws NotFoundException and ForbiddenException on invalid item or cross-branch access', async () => {
@@ -62,7 +83,7 @@ describe('KitchenService (KDS Queue, Item Lifecycle & Branch Scope)', () => {
       service.updateOrderItemStatus(
         'missing',
         { status: KitchenItemStatus.PREPARING },
-        { id: 'k1', role: Role.KITCHEN, branchId: 'branch-1' } as never,
+        kitchenUser,
       ),
     ).rejects.toThrow(NotFoundException);
 
@@ -72,26 +93,18 @@ describe('KitchenService (KDS Queue, Item Lifecycle & Branch Scope)', () => {
       batch: { branchId: 'branch-2', tableId: 't1', invoice: {}, table: {} },
     });
     await expect(
-      service.updateOrderItemStatus(
-        'i1',
-        { status: KitchenItemStatus.PREPARING },
-        { id: 'k1', role: Role.KITCHEN, branchId: 'branch-1' } as never,
-      ),
+      service.updateOrderItemStatus('i1', { status: KitchenItemStatus.PREPARING }, kitchenUser),
     ).rejects.toThrow(ForbiddenException);
   });
 
-  it('blocks status transition on already SERVED/CANCELLED dish and notifies when READY', async () => {
+  it('blocks status transition on already SERVED/CANCELLED dish and notifies when READY or CANCELLED', async () => {
     mockPrisma.orderItem.findUnique.mockResolvedValueOnce({
       id: 'i1',
       status: KitchenItemStatus.SERVED,
       batch: { branchId: 'branch-1', tableId: 't1', invoice: {}, table: {} },
     });
     await expect(
-      service.updateOrderItemStatus(
-        'i1',
-        { status: KitchenItemStatus.PREPARING },
-        { id: 'k1', role: Role.KITCHEN, branchId: 'branch-1' } as never,
-      ),
+      service.updateOrderItemStatus('i1', { status: KitchenItemStatus.PREPARING }, kitchenUser),
     ).rejects.toThrow(BadRequestException);
 
     mockPrisma.orderItem.findUnique.mockResolvedValueOnce({
@@ -116,11 +129,166 @@ describe('KitchenService (KDS Queue, Item Lifecycle & Branch Scope)', () => {
     const updated = await service.updateOrderItemStatus(
       'i2',
       { status: KitchenItemStatus.READY },
-      { id: 'k1', role: Role.KITCHEN, branchId: 'branch-1' } as never,
+      kitchenUser,
     );
-
     expect(updated.status).toBe(KitchenItemStatus.READY);
     expect(mockGateway.notifyKitchenItemStatusChanged).toHaveBeenCalledTimes(1);
     expect(mockNotifications.onKitchenItemReady).toHaveBeenCalledTimes(1);
+
+    mockPrisma.orderItem.findUnique.mockResolvedValueOnce({
+      id: 'i3',
+      status: KitchenItemStatus.QUEUED,
+      batch: {
+        branchId: 'branch-1',
+        tableId: 't1',
+        table: { tableNumber: 'B101' },
+      },
+      menuItem: { name: 'Canh Chua' },
+    });
+    mockPrisma.orderItem.update.mockResolvedValueOnce({
+      id: 'i3',
+      status: KitchenItemStatus.CANCELLED,
+      batch: { table: { tableNumber: 'B101' } },
+      menuItem: { name: 'Canh Chua' },
+    });
+
+    const cancelled = await service.updateOrderItemStatus(
+      'i3',
+      { status: KitchenItemStatus.CANCELLED, cancelledReason: 'Hết cá' },
+      kitchenUser,
+    );
+    expect(cancelled.status).toBe(KitchenItemStatus.CANCELLED);
+    expect(mockNotifications.onKitchenItemCancelled).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects skipping, backward, and self status transitions on items (#85)', async () => {
+    const baseItem = {
+      id: 'i-trans',
+      batch: {
+        branchId: 'branch-1',
+        tableId: 't1',
+        table: { tableNumber: 'B101' },
+      },
+      menuItem: { name: 'Gỏi Cuốn' },
+    };
+
+    const invalidCases: Array<[KitchenItemStatus, KitchenItemStatus]> = [
+      [KitchenItemStatus.QUEUED, KitchenItemStatus.SERVED],
+      [KitchenItemStatus.QUEUED, KitchenItemStatus.READY],
+      [KitchenItemStatus.QUEUED, KitchenItemStatus.QUEUED],
+      [KitchenItemStatus.PREPARING, KitchenItemStatus.QUEUED],
+      [KitchenItemStatus.READY, KitchenItemStatus.QUEUED],
+      [KitchenItemStatus.READY, KitchenItemStatus.PREPARING],
+    ];
+
+    for (const [from, to] of invalidCases) {
+      mockPrisma.orderItem.findUnique.mockResolvedValueOnce({ ...baseItem, status: from });
+      await expect(
+        service.updateOrderItemStatus('i-trans', { status: to }, kitchenUser),
+      ).rejects.toThrow(BadRequestException);
+    }
+    expect(mockPrisma.orderItem.update).not.toHaveBeenCalled();
+  });
+
+  it('updates mixed-status batch only for eligible source statuses and rejects ineligible batches (#85)', async () => {
+    mockPrisma.orderBatch.findUnique.mockResolvedValueOnce(null);
+    await expect(
+      service.updateOrderBatchStatus('missing', { status: KitchenItemStatus.READY }, kitchenUser),
+    ).rejects.toThrow(NotFoundException);
+
+    mockPrisma.orderBatch.findUnique.mockResolvedValueOnce({
+      id: 'b1',
+      branchId: 'branch-2',
+      tableId: 't1',
+      batchNumber: 1,
+      table: { tableNumber: 'B201' },
+      items: [{ id: 'i1', status: KitchenItemStatus.PREPARING }],
+    });
+    await expect(
+      service.updateOrderBatchStatus('b1', { status: KitchenItemStatus.READY }, kitchenUser),
+    ).rejects.toThrow(ForbiddenException);
+
+    mockPrisma.orderBatch.findUnique.mockResolvedValueOnce({
+      id: 'b1',
+      branchId: 'branch-1',
+      tableId: 't1',
+      batchNumber: 1,
+      table: { tableNumber: 'B101' },
+      items: [
+        { id: 'i1', status: KitchenItemStatus.QUEUED },
+        { id: 'i2', status: KitchenItemStatus.SERVED },
+      ],
+    });
+    await expect(
+      service.updateOrderBatchStatus('b1', { status: KitchenItemStatus.READY }, kitchenUser),
+    ).rejects.toThrow(BadRequestException);
+
+    mockPrisma.orderBatch.findUnique.mockResolvedValueOnce({
+      id: 'b1',
+      branchId: 'branch-1',
+      tableId: 't1',
+      batchNumber: 1,
+      table: { tableNumber: 'B101' },
+      items: [{ id: 'i1', status: KitchenItemStatus.READY }],
+    });
+    await expect(
+      service.updateOrderBatchStatus('b1', { status: KitchenItemStatus.QUEUED }, kitchenUser),
+    ).rejects.toThrow(BadRequestException);
+
+    mockPrisma.orderBatch.findUnique
+      .mockResolvedValueOnce({
+        id: 'b1',
+        branchId: 'branch-1',
+        tableId: 't1',
+        batchNumber: 1,
+        table: { tableNumber: 'B101' },
+        items: [
+          { id: 'i1', status: KitchenItemStatus.PREPARING },
+          { id: 'i2', status: KitchenItemStatus.QUEUED },
+          { id: 'i3', status: KitchenItemStatus.SERVED },
+        ],
+      })
+      .mockResolvedValueOnce({
+        id: 'b1',
+        table: { id: 't1', tableNumber: 'B101', floor: 1 },
+        items: [
+          { id: 'i1', status: KitchenItemStatus.READY },
+          { id: 'i2', status: KitchenItemStatus.QUEUED },
+          { id: 'i3', status: KitchenItemStatus.SERVED },
+        ],
+      });
+    mockPrisma.orderItem.updateMany.mockResolvedValueOnce({ count: 1 });
+
+    const updatedBatch = await service.updateOrderBatchStatus(
+      'b1',
+      { status: KitchenItemStatus.READY },
+      kitchenUser,
+    );
+    expect(updatedBatch?.id).toBe('b1');
+    const batchUpdateCall = mockPrisma.orderItem.updateMany.mock.calls[0] as [
+      { where: { batchId: string; status: { in: KitchenItemStatus[] } } },
+    ];
+    expect(batchUpdateCall[0].where).toEqual({
+      batchId: 'b1',
+      status: { in: [KitchenItemStatus.PREPARING] },
+    });
+    expect(mockGateway.notifyKitchenItemStatusChanged).toHaveBeenCalledTimes(1);
+    expect(mockNotifications.onKitchenItemReady).toHaveBeenCalledTimes(1);
+
+    mockPickupService.updatePickupOrderStatus.mockResolvedValueOnce({
+      id: 'p1',
+      status: PickupOrderStatus.READY,
+    });
+    const pickupRes = await service.updatePickupOrderStatus(
+      'p1',
+      PickupOrderStatus.READY,
+      kitchenUser,
+    );
+    expect(pickupRes.status).toBe(PickupOrderStatus.READY);
+    expect(mockPickupService.updatePickupOrderStatus).toHaveBeenCalledWith(
+      'p1',
+      { status: PickupOrderStatus.READY },
+      kitchenUser,
+    );
   });
 });

@@ -139,8 +139,9 @@ export class SepayGatewayService {
       }
     }
 
+    const responseText = await response.text().catch(() => '');
+
     if (response.ok) {
-      const responseText = await response.text();
       try {
         const json = JSON.parse(responseText) as { pay_url?: string; url?: string };
         const checkoutRedirect = json.pay_url || json.url;
@@ -152,8 +153,7 @@ export class SepayGatewayService {
       }
     }
 
-    const errorText = await response.text().catch(() => '');
-    this.logger.error(`Khởi tạo thanh toán SePay thất bại [${response.status}]: ${errorText}`);
+    this.logger.error(`Khởi tạo thanh toán SePay thất bại [${response.status}]: ${responseText}`);
     throw new BadGatewayException('Không thể kết nối cổng thanh toán SePay. Vui lòng thử lại.');
   }
 
