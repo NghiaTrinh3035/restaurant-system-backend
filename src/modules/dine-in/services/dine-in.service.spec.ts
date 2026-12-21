@@ -291,6 +291,7 @@ describe('DineInService', () => {
         id: 'inv-1',
         invoiceCode: 'INV-001',
         status: InvoiceStatus.OPEN,
+        reservation: { reservationCode: 'RES-20261221-ABCD' },
       });
       h.tx.invoice.findUniqueOrThrow.mockResolvedValueOnce({
         id: 'inv-1',
@@ -301,8 +302,18 @@ describe('DineInService', () => {
 
       const res = await h.service.requestPayment('table-1');
       expect(res.status).toBe(InvoiceStatus.PAYMENT_PENDING);
-      expect(h.tablesGateway.notifyTablePaymentRequested).toHaveBeenCalledTimes(1);
-      expect(h.notificationsService.onTablePaymentRequested).toHaveBeenCalledTimes(1);
+      expect(h.tablesGateway.notifyTablePaymentRequested).toHaveBeenCalledWith(
+        'branch-1',
+        'table-1',
+        expect.objectContaining({
+          reservationCode: 'RES-20261221-ABCD',
+        }),
+      );
+      expect(h.notificationsService.onTablePaymentRequested).toHaveBeenCalledWith(
+        expect.objectContaining({
+          reservationCode: 'RES-20261221-ABCD',
+        }),
+      );
     });
 
     it('settles invoice, creates remaining settlement payment, marks table DIRTY and completes reservation', async () => {

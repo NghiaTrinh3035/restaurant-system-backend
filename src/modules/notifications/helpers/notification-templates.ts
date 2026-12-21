@@ -645,21 +645,30 @@ export function buildStaffTablePaymentRequestedNotification(params: {
   tableNumber: string;
   invoiceId: string;
   invoiceCode: string;
+  reservationCode?: string;
   finalAmount: number;
 }): BuiltNotificationPayload {
+  const link = params.reservationCode
+    ? `/staff/reservations?code=${encodeURIComponent(params.reservationCode)}&settle=1`
+    : `/staff/reservations?settleTable=${encodeURIComponent(params.tableId)}`;
+  const refLabel = params.reservationCode
+    ? `Đơn ${params.reservationCode}`
+    : `Hóa đơn ${params.invoiceCode}`;
+
   return {
     branchId: params.branchId,
     type: NotificationType.TABLE_PAYMENT_REQUESTED,
     category: 'KITCHEN',
     title: `Bàn ${params.tableNumber} yêu cầu thanh toán!`,
-    body: `Khách tại Bàn ${params.tableNumber} (Hóa đơn ${params.invoiceCode} · ${formatCurrency(params.finalAmount)}) vừa bấm yêu cầu thanh toán.`,
-    link: `/staff/table-turnover?table=${encodeURIComponent(params.tableId)}`,
+    body: `Khách tại Bàn ${params.tableNumber} (${refLabel} · ${formatCurrency(params.finalAmount)}) vừa bấm yêu cầu thanh toán.`,
+    link,
     data: {
       branchId: params.branchId,
       tableId: params.tableId,
       tableNumber: params.tableNumber,
       invoiceId: params.invoiceId,
       invoiceCode: params.invoiceCode,
+      ...(params.reservationCode ? { reservationCode: params.reservationCode } : {}),
       finalAmount: params.finalAmount,
     },
   };
