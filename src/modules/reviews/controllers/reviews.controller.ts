@@ -24,6 +24,7 @@ import { Public } from 'src/core/common/decorators/public.decorator';
 import { PublicEdgeCache } from 'src/core/common/decorators/public-edge-cache.decorator';
 import { CurrentUser } from 'src/core/common/decorators/current-user.decorator';
 import { ResponseMessage } from 'src/core/common/decorators/response-message.decorator';
+import { ApiResponseDto } from 'src/core/dto/api-response.dto';
 import { Roles } from 'src/core/common/decorators/roles.decorator';
 import { JwtAuthGuard } from 'src/core/common/guards/jwt-auth.guard';
 import { RolesGuard } from 'src/core/common/guards/roles.guard';
@@ -57,7 +58,9 @@ export class ReviewsController {
     @CurrentUser() user: ICurrentUser,
     @Query() query: PaginationQueryDto,
   ) {
-    return this.reviewsService.getMyReviews(user, query);
+    // Bọc ApiResponseDto để TransformInterceptor không bóc riêng items và làm mất reviewedReservations/reviewedPickupOrders
+    const data = await this.reviewsService.getMyReviews(user, query);
+    return new ApiResponseDto(true, 'Lấy danh sách đánh giá của bạn thành công.', data);
   }
 
   @Get('branch-summaries')
@@ -79,7 +82,8 @@ export class ReviewsController {
     @Param('branchId', ParseUUIDPipe) branchId: string,
     @Query() query: PaginationQueryDto,
   ) {
-    return this.reviewsService.getBranchReviews(branchId, query);
+    const data = await this.reviewsService.getBranchReviews(branchId, query);
+    return new ApiResponseDto(true, 'Lấy danh sách đánh giá chi nhánh thành công.', data);
   }
 
   @Get('admin')
@@ -89,7 +93,8 @@ export class ReviewsController {
   @ApiOperation({ summary: 'Quản trị viên xem và lọc toàn bộ đánh giá khách hàng toàn chuỗi' })
   @ResponseMessage('Lấy danh sách quản trị đánh giá thành công.')
   async getAdminReviews(@Query() query: QueryReviewDto) {
-    return this.reviewsService.getAdminReviews(query);
+    const data = await this.reviewsService.getAdminReviews(query);
+    return new ApiResponseDto(true, 'Lấy danh sách quản trị đánh giá thành công.', data);
   }
 
   @Patch('admin/:id')
