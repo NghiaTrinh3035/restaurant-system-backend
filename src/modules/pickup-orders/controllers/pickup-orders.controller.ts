@@ -113,6 +113,19 @@ export class PickupOrdersController {
     return this.pickupOrdersService.updatePickupOrderStatus(id, dto, user);
   }
 
+  @Post(':id/confirm-cash-payment')
+  @UseGuards(JwtAuthGuard, RolesGuard)
+  @Roles(Role.STAFF, Role.ADMIN)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Nhân viên xác nhận đã thu tiền mặt (COD) cho đơn mang về' })
+  @ResponseMessage('Đã xác nhận thu tiền mặt cho đơn mang về.')
+  async confirmCashPayment(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: ICurrentUser,
+  ) {
+    return this.pickupOrdersService.confirmCashPayment(id, user);
+  }
+
   @Post('verify-code')
   @UseGuards(JwtAuthGuard, RolesGuard)
   @Roles(Role.STAFF, Role.ADMIN)
