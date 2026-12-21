@@ -113,7 +113,35 @@ describe('TableLockService (Real-time Redis Lock & Anti-Collision)', () => {
     expect(res).toHaveLength(2);
     expect(res[0].lockStatus).toEqual({ isLocked: true, lockedByMe: true, expiresIn: 420 });
     expect(res[0].isReserved).toBe(false);
+    expect(res[0].isOccupiedNow).toBe(false);
     expect(res[1].isReserved).toBe(true);
+    expect(res[1].isOccupiedNow).toBe(false);
+  });
+
+  it('marks OCCUPIED tables near now with isOccupiedNow=true and isReserved=true', async () => {
+    mockPrisma.restaurantBranch.findUnique.mockResolvedValue({
+      id: 'b1',
+      status: RestaurantBranchStatus.ACTIVE,
+      slotDurationMinutes: 90,
+    });
+    mockPrisma.restaurantTable.findMany.mockResolvedValue([
+      { id: 't1', tableNumber: 'B101', floor: 1, status: RestaurantTableStatus.OCCUPIED },
+      { id: 't2', tableNumber: 'B102', floor: 1, status: RestaurantTableStatus.AVAILABLE },
+    ]);
+    mockPrisma.reservation.findMany.mockResolvedValue([]);
+    mockRedis.smembers.mockResolvedValueOnce([]);
+
+    const res = await service.searchAvailableTables({
+      branchId: 'b1',
+      date: '2026-12-12',
+      time: '13:00',
+      partySize: 2,
+    });
+
+    expect(res[0].isReserved).toBe(true);
+    expect(res[0].isOccupiedNow).toBe(true);
+    expect(res[1].isReserved).toBe(false);
+    expect(res[1].isOccupiedNow).toBe(false);
   });
 
   it('rejects locking a past time slot or DIRTY/MAINTENANCE/reserved table', async () => {

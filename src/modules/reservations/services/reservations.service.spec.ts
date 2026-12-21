@@ -218,6 +218,9 @@ function createHarness() {
 
   const configService = {
     getOrThrow: jest.fn().mockReturnValue('test-qr-secret'),
+    get: jest.fn((key: string) =>
+      key === 'BACKEND_PUBLIC_URL' ? 'https://api.foodhub.vn' : undefined,
+    ),
   };
 
   const service = new ReservationsService(
@@ -491,6 +494,10 @@ describe('ReservationsService', () => {
       );
       expect(upcoming.items[0].canCancel).toBe(true);
       expect(upcoming.items[0].qrCheckInPayload).toContain('RES-20261221-ABCD');
+      expect(upcoming.items[0].qrCheckInPayload).not.toContain('0901234567');
+      expect(upcoming.items[0].qrImageUrl).toContain(
+        'https://api.foodhub.vn/api/reservations/RES-20261221-ABCD/qr.png?sig=',
+      );
 
       await h.service.getMyReservations({ timeline: 'PAST' as never }, customerUser);
       expect(h.prisma.reservation.findMany).toHaveBeenCalledTimes(2);

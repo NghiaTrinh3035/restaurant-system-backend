@@ -247,5 +247,35 @@ describe('ReservationAvailabilityService', () => {
       expect(slot1700).toEqual({ time: '17:00', isAvailable: true, remainingTables: 1 });
       expect(slot1930).toEqual({ time: '19:30', isAvailable: true, remainingTables: 2 });
     });
+
+    it('excludes currently OCCUPIED tables from near-now slots today while keeping later slots', async () => {
+      jest.useFakeTimers();
+      try {
+        jest.setSystemTime(new Date('2026-12-21T05:00:00.000Z')); // 12:00 VN
+        const occupiedTable = { ...makeTable('t1', 4), status: RestaurantTableStatus.OCCUPIED };
+        prisma.restaurantBranch.findUnique.mockResolvedValue(
+          makeBranch({
+            openingTime: '09:00',
+            closingTime: '22:00',
+            slotDurationMinutes: 90,
+            tables: [occupiedTable, makeTable('t2', 4)],
+          }),
+        );
+        prisma.reservation.findMany.mockResolvedValue([]);
+
+        const res = await service.getAvailableSlots({
+          branchId: 'branch-1',
+          date: '2026-12-21',
+          guestCount: 4,
+        });
+
+        const nearSlot = res.slots.find((s) => s.time === '13:00');
+        const laterSlot = res.slots.find((s) => s.time === '14:00');
+        expect(nearSlot).toEqual({ time: '13:00', isAvailable: true, remainingTables: 1 });
+        expect(laterSlot).toEqual({ time: '14:00', isAvailable: true, remainingTables: 2 });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
   });
 });
