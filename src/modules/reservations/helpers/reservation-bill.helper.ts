@@ -8,7 +8,7 @@ import {
   ReservationStatus,
 } from '@prisma/client';
 import { hasReservationStarted } from './reservation.helper';
-import { buildReservationQrImageUrl } from './reservation-qr.helper';
+import { buildReservationQrImageUrl, buildReservationQrPayload } from './reservation-qr.helper';
 
 export const RESERVATION_FULL_INCLUDE = {
   branch: true,
@@ -36,15 +36,28 @@ export function enrichMyReservationItem<
     customerName: string;
     status: ReservationStatus;
   },
->(r: T, editableStatuses: ReservationStatus[]) {
-  const qrCheckInPayload = JSON.stringify({
-    code: r.reservationCode,
+>(
+  r: T,
+  editableStatuses: ReservationStatus[],
+  qrConfig?: {
+    secret: string;
+    backendPublicUrl?: string;
+    paymentCallbackBaseUrl?: string;
+  },
+) {
+  const qrCheckInPayload = buildReservationQrPayload({
+    reservationCode: r.reservationCode,
     branchId: r.branchId,
-    date: r.reservationDate.toISOString().split('T')[0],
-    time: r.reservationTime,
-    phone: r.customerPhone,
-    name: r.customerName,
   });
+
+  const qrImageUrl = qrConfig?.secret
+    ? buildReservationQrImageUrl({
+        reservationCode: r.reservationCode,
+        secret: qrConfig.secret,
+        backendPublicUrl: qrConfig.backendPublicUrl,
+        paymentCallbackBaseUrl: qrConfig.paymentCallbackBaseUrl,
+      })
+    : null;
 
   const canCancel =
     editableStatuses.includes(r.status) &&
@@ -53,6 +66,7 @@ export function enrichMyReservationItem<
   return {
     ...r,
     qrCheckInPayload,
+    qrImageUrl,
     canCancel,
   };
 }

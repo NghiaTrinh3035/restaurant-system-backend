@@ -231,6 +231,7 @@ export class TableLockService {
     const results: Array<
       (typeof tables)[number] & {
         isReserved: boolean;
+        isOccupiedNow: boolean;
         lockStatus: { isLocked: boolean; lockedByMe: boolean; expiresIn: number | null };
       }
     > = [];
@@ -246,10 +247,11 @@ export class TableLockService {
 
       if (!dto.includeLocked && otherLock) continue;
 
+      const isOccupiedNow = occupiedBlocks && table.status === RestaurantTableStatus.OCCUPIED;
       results.push({
         ...table,
-        isReserved:
-          reservedIds.has(table.id) || (occupiedBlocks && table.status === RestaurantTableStatus.OCCUPIED),
+        isReserved: reservedIds.has(table.id) || isOccupiedNow,
+        isOccupiedNow,
         lockStatus: {
           isLocked: !!activeLock,
           lockedByMe: !!myLock,
