@@ -311,13 +311,19 @@ export class ReservationAvailabilityService {
     ).filter((time) => timeStringToMinutes(time) >= minStartMins);
 
     const reservations = await this.getActiveReservations(branch.id, query.date);
+    const nonOccupiedTables = branch.tables.filter(
+      (t) => t.status !== RestaurantTableStatus.OCCUPIED,
+    );
 
     const slots = timeSlots.map((time) => {
+      const startMins = timeStringToMinutes(time);
+      const isNearNow = query.date === now.date && startMins < now.minutes + duration;
+      const candidateTables = isNearNow ? nonOccupiedTables : branch.tables;
       const remaining = this.countRemainingTables(
-        branch.tables,
+        candidateTables,
         reservations,
         guestCount,
-        timeStringToMinutes(time),
+        startMins,
         duration,
       );
       return { time, isAvailable: remaining > 0, remainingTables: remaining };

@@ -477,7 +477,12 @@ export class ReservationsService {
       this.prisma.reservation.count({ where }),
     ]);
 
-    const enrichedItems = items.map((r) => enrichMyReservationItem(r, EDITABLE_STATUSES));
+    const qrConfig = {
+      secret: this.configService.getOrThrow<string>('JWT_ACCESS_SECRET'),
+      backendPublicUrl: this.configService.get<string>('BACKEND_PUBLIC_URL'),
+      paymentCallbackBaseUrl: this.configService.get<string>('PAYMENT_CALLBACK_BASE_URL'),
+    };
+    const enrichedItems = items.map((r) => enrichMyReservationItem(r, EDITABLE_STATUSES, qrConfig));
 
     return {
       items: enrichedItems,
