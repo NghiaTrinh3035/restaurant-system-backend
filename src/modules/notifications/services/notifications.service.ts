@@ -465,6 +465,7 @@ export class NotificationsService {
     tableNumber: string;
     invoiceId: string;
     invoiceCode: string;
+    reservationCode?: string;
     finalAmount: number;
   }) {
     return this.notifyBranchStaff(

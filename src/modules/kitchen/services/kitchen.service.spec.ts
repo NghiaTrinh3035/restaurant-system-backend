@@ -73,6 +73,21 @@ describe('KitchenService (KDS Queue, Item Lifecycle & Branch Scope)', () => {
       readyCount: 2,
       totalActive: 4,
     });
+    expect(mockPrisma.pickupOrder.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          branchId: 'branch-1',
+          status: {
+            in: [
+              PickupOrderStatus.CONFIRMED,
+              PickupOrderStatus.PREPARING,
+              PickupOrderStatus.READY,
+            ],
+          },
+        },
+        orderBy: [{ pickupDate: 'asc' }, { pickupTime: 'asc' }, { createdAt: 'asc' }],
+      }),
+    );
 
     await expect(service.getKitchenQueue({}, adminNoBranch)).rejects.toThrow(BadRequestException);
   });
