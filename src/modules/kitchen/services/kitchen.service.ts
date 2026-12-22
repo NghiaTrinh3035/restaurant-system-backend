@@ -22,7 +22,6 @@ import {
 import { QueryKitchenQueueDto } from '../dtos/query-kitchen-queue.dto';
 import { UpdateKitchenItemStatusDto } from '../dtos/update-kitchen-item-status.dto';
 import { UpdateKitchenBatchStatusDto } from '../dtos/update-kitchen-batch-status.dto';
-import { getLocalNow, toDateOnly } from 'src/modules/dine-in/helpers/dine-in.helper';
 
 type DineInBatchPayload = Prisma.OrderBatchGetPayload<{
   include: {
@@ -83,9 +82,6 @@ export class KitchenService {
   async getKitchenQueue(query: QueryKitchenQueueDto, user: ICurrentUser) {
     const branchId = this.resolveBranchId(query.branchId, user);
 
-    const now = getLocalNow();
-    const today = toDateOnly(now.date);
-
     // Xây dựng điều kiện lọc trạng thái món tại bàn
     const itemStatusCondition: Prisma.EnumKitchenItemStatusFilter | KitchenItemStatus =
       query.status && query.status !== 'ALL'
@@ -131,10 +127,10 @@ export class KitchenService {
 
     let pickupOrders: PickupOrderPayload[] = [];
     if (fetchPickup) {
+      // Hiển thị mọi đơn mang về đang hoạt động (kể cả đơn đặt cho ngày mai khi staff đã đẩy bếp)
       pickupOrders = await this.prisma.pickupOrder.findMany({
         where: {
           branchId,
-          pickupDate: today,
           status: {
             in: [
               PickupOrderStatus.CONFIRMED,
@@ -152,7 +148,7 @@ export class KitchenService {
             },
           },
         },
-        orderBy: [{ pickupTime: 'asc' }, { createdAt: 'asc' }],
+        orderBy: [{ pickupDate: 'asc' }, { pickupTime: 'asc' }, { createdAt: 'asc' }],
         take: 100,
       });
     }

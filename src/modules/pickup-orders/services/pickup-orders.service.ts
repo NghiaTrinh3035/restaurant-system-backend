@@ -17,6 +17,7 @@ import { UpdatePickupOrderStatusDto } from '../dtos/update-pickup-order-status.d
 import { PaginationMetaDto } from 'src/core/dto/api-response.dto';
 import { PaginationQueryDto } from 'src/core/dto/pagination-query.dto';
 import {
+  PaymentProvider,
   PaymentPurpose,
   PaymentStatus,
   PickupOrderStatus,
@@ -685,6 +686,7 @@ export class PickupOrdersService {
         include: {
           branch: true,
           items: { include: { menuItem: true } },
+          payments: PICKUP_PAYMENT_SUMMARY_INCLUDE,
           user: { select: { email: true, fullName: true } },
         },
       });
@@ -744,6 +746,66 @@ export class PickupOrdersService {
           err,
         );
       });
+
+    return updated;
+  }
+
+  async confirmCashPayment(id: string, user: ICurrentUser) {
+    const order = await this.getPickupOrderById(id, user);
+
+    assertBranchAccess(
+      user,
+      order.branchId,
+      'Bạn chỉ có quyền xác nhận thu tiền đơn hàng thuộc chi nhánh của mình.',
+    );
+
+    if (order.status === PickupOrderStatus.CANCELLED) {
+      throw new BadRequestException('Không thể thu tiền cho đơn hàng đã bị hủy.');
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const existingSuccess = await tx.paymentTransaction.findFirst({
+        where: {
+          pickupOrderId: order.id,
+          status: PaymentStatus.SUCCESS,
+        },
+        select: { id: true },
+      });
+      if (existingSuccess) {
+        throw new ConflictException('Đơn hàng này đã được ghi nhận thanh toán trước đó.');
+      }
+
+      await tx.paymentTransaction.updateMany({
+        where: { pickupOrderId: order.id, status: PaymentStatus.PENDING },
+        data: { status: PaymentStatus.EXPIRED },
+      });
+
+      const now = new Date();
+      await tx.paymentTransaction.create({
+        data: {
+          transactionCode: `CASH-${order.orderCode}`,
+          provider: PaymentProvider.CASH,
+          purpose: PaymentPurpose.PICKUP_ORDER,
+          status: PaymentStatus.SUCCESS,
+          amount: order.totalAmount,
+          pickupOrderId: order.id,
+          userId: order.userId,
+          expiresAt: now,
+          paidAt: now,
+        },
+      });
+
+      return tx.pickupOrder.findUniqueOrThrow({
+        where: { id: order.id },
+        include: PICKUP_DETAIL_INCLUDE,
+      });
+    });
+
+    try {
+      this.tablesGateway.notifyPickupOrderEvent('pickupOrder:statusChanged', updated);
+    } catch {
+      // Bỏ qua lỗi socket
+    }
 
     return updated;
   }

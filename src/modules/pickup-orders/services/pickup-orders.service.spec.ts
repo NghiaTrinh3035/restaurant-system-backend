@@ -63,6 +63,8 @@ describe('PickupOrdersService (refactored helpers)', () => {
         findUniqueOrThrow: jest.fn().mockResolvedValue(baseOrder),
       },
       paymentTransaction: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockResolvedValue({ id: 'tx-cash-1' }),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
     };
@@ -192,6 +194,43 @@ describe('PickupOrdersService (refactored helpers)', () => {
       { pickupOrderId: 'order-1' },
       'Hết nguyên liệu',
       tx,
+    );
+  });
+
+  it('records a successful CASH transaction when staff confirms COD payment', async () => {
+    const { service, tx, gateway } = createService();
+    tx.pickupOrder.findUniqueOrThrow.mockResolvedValueOnce({
+      ...baseOrder,
+      payments: [{ id: 'tx-cash-1', provider: 'CASH', status: PaymentStatus.SUCCESS, amount: 150000 }],
+    });
+
+    const result = await service.confirmCashPayment('order-1', staffUser);
+
+    expect(tx.paymentTransaction.create).toHaveBeenCalledTimes(1);
+    const createCalls = tx.paymentTransaction.create.mock.calls as Array<
+      [{ data: Record<string, unknown> }]
+    >;
+    expect(createCalls[0][0].data).toMatchObject({
+      transactionCode: 'CASH-PU-20261225-0001',
+      provider: 'CASH',
+      purpose: 'PICKUP_ORDER',
+      status: PaymentStatus.SUCCESS,
+      amount: 150000,
+      pickupOrderId: 'order-1',
+    });
+    expect(gateway.notifyPickupOrderEvent).toHaveBeenCalledWith(
+      'pickupOrder:statusChanged',
+      expect.anything(),
+    );
+    expect(result.payments).toHaveLength(1);
+  });
+
+  it('rejects duplicate cash confirmation when order is already paid', async () => {
+    const { service, tx } = createService();
+    tx.paymentTransaction.findFirst.mockResolvedValueOnce({ id: 'existing-paid-tx' });
+
+    await expect(service.confirmCashPayment('order-1', staffUser)).rejects.toThrow(
+      'Đơn hàng này đã được ghi nhận thanh toán trước đó.',
     );
   });
 });

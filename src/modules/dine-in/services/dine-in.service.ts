@@ -445,6 +445,11 @@ export class DineInService {
         tableId,
         status: { in: [InvoiceStatus.OPEN, InvoiceStatus.PAYMENT_PENDING] },
       },
+      include: {
+        reservation: {
+          select: { reservationCode: true },
+        },
+      },
     });
 
     if (!invoice) {
@@ -468,6 +473,8 @@ export class DineInService {
       });
     });
 
+    const reservationCode = invoice.reservation?.reservationCode;
+
     try {
       this.tablesGateway.notifyTablePaymentRequested(table.branchId, tableId, {
         tableId,
@@ -475,6 +482,7 @@ export class DineInService {
         floor: table.floor,
         invoiceId: invoice.id,
         invoiceCode: invoice.invoiceCode,
+        reservationCode,
         finalAmount: Number(updated.finalAmount),
       });
     } catch {
@@ -488,6 +496,7 @@ export class DineInService {
         tableNumber: table.tableNumber,
         invoiceId: invoice.id,
         invoiceCode: invoice.invoiceCode,
+        reservationCode,
         finalAmount: Number(updated.finalAmount),
       })
       .catch((err) => {
