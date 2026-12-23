@@ -32,6 +32,7 @@ import {
   ORDER_BATCH_WITH_ITEMS_INCLUDE,
   buildDineInOrderLines,
   buildSeatedPreOrderItems,
+  finalizeKitchenItemsForClosedInvoiceInTx,
   generateInvoiceCode,
   mapDineInMenuItems,
 } from '../helpers/dine-in.helper';
@@ -593,6 +594,8 @@ export class DineInService {
             include: INVOICE_WITH_BATCHES_INCLUDE,
           });
 
+          await finalizeKitchenItemsForClosedInvoiceInTx(tx, invoiceId, InvoiceStatus.PAID, now);
+
           await tx.restaurantTable.update({
             where: { id: lockedInvoice.tableId },
             data: {
@@ -962,6 +965,7 @@ export class DineInService {
           },
         });
         if (claim.count > 0) {
+          await finalizeKitchenItemsForClosedInvoiceInTx(tx, inv.id, nextStatus, now);
           results.push({
             id: inv.id,
             branchId: inv.branchId,

@@ -9,6 +9,7 @@ import {
 } from '@prisma/client';
 import { hasReservationStarted } from './reservation.helper';
 import { buildReservationQrImageUrl, buildReservationQrPayload } from './reservation-qr.helper';
+import { finalizeKitchenItemsForClosedInvoiceInTx } from 'src/modules/dine-in/helpers/dine-in.helper';
 
 export const RESERVATION_FULL_INCLUDE = {
   branch: true,
@@ -447,6 +448,7 @@ export async function closeReservationInvoicesInTx(
         closedAt: now,
       },
     });
+    await finalizeKitchenItemsForClosedInvoiceInTx(tx, closedInv.id, nextStatus, now);
     closedInvoices.push({
       id: closedInv.id,
       invoiceCode: closedInv.invoiceCode,
