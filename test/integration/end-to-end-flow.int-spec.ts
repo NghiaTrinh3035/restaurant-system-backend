@@ -167,11 +167,23 @@ describe('End-to-end reservation flow & branch RBAC (real PostgreSQL + Redis)', 
     expect(billBefore.remainingAmount).toBe(150000);
     expect(billBefore.isSettled).toBe(false);
 
-    const settleRes = await request(server)
+    const blockedSettleRes = await request(server)
       .post(`/api/reservations/${reservationId}/settle`)
       .set('Authorization', `Bearer ${fixtures.staffA.token}`)
       .set('X-Forwarded-For', '10.2.0.6')
-      .send({ paymentMethod: PaymentProvider.CASH, note: 'Paid remaining balance' });
+      .send({ paymentMethod: PaymentProvider.CASH, note: 'Unconfirmed unserved items' });
+
+    expect(blockedSettleRes.status).toBe(400);
+
+    const settleRes = await request(server)
+      .post(`/api/reservations/${reservationId}/settle`)
+      .set('Authorization', `Bearer ${fixtures.staffA.token}`)
+      .set('X-Forwarded-For', '10.2.0.7')
+      .send({
+        paymentMethod: PaymentProvider.CASH,
+        note: 'Paid remaining balance',
+        confirmUnservedItems: true,
+      });
 
     expect(settleRes.status).toBe(200);
     const settledBill = (

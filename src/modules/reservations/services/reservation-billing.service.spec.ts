@@ -127,6 +127,14 @@ function createHarness() {
   const prisma = {
     $transaction: jest.fn((cb: (client: typeof tx) => unknown) => Promise.resolve(cb(tx))),
     reservation: { findFirst: jest.fn() },
+    invoice: {
+      findMany: jest.fn().mockResolvedValue([]),
+      findUnique: jest.fn().mockResolvedValue(null),
+      update: jest.fn(),
+    },
+    orderItem: {
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+    },
   };
   const reservationsService = {
     getReservationById: jest.fn(),
@@ -139,6 +147,8 @@ function createHarness() {
     notifyTableStatusChanged: jest.fn(),
     notifyTableInvoiceClosed: jest.fn(),
     notifyPaymentUpdated: jest.fn(),
+    notifyTableBillUpdated: jest.fn(),
+    notifyKitchenItemStatusChanged: jest.fn(),
   };
   const mailService = {
     sendReservationInvoiceEmail: jest.fn().mockResolvedValue(undefined),
@@ -332,5 +342,134 @@ describe('ReservationBillingService', () => {
       '10.0.0.1',
     );
     expect(res).toEqual({ payUrl: 'https://momo.test/settle' });
+  });
+
+  it('blocks settling when unserved kitchen items remain unless cancelled or explicitly confirmed', async () => {
+    const h = createHarness();
+    const withQueuedAndServed = makeBillReservation({
+      invoices: [
+        {
+          id: 'inv-1',
+          invoiceCode: 'INV-001',
+          branchId: 'branch-1',
+          tableId: 't1',
+          discountAmount: 0,
+          status: InvoiceStatus.OPEN,
+          batches: [
+            {
+              batchNumber: 1,
+              items: [
+                {
+                  id: 'item-served',
+                  menuItemId: 'm1',
+                  quantity: 1,
+                  unitPrice: 200000,
+                  subtotal: 200000,
+                  status: KitchenItemStatus.SERVED,
+                  menuItem: { id: 'm1', name: 'Lẩu Hải Sản', imageUrl: null },
+                },
+                {
+                  id: 'item-queued',
+                  menuItemId: 'm2',
+                  quantity: 1,
+                  unitPrice: 100000,
+                  subtotal: 100000,
+                  status: KitchenItemStatus.QUEUED,
+                  menuItem: { id: 'm2', name: 'Gỏi Cuốn', imageUrl: null },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    h.reservationsService.getReservationById.mockResolvedValue(withQueuedAndServed);
+    h.prisma.reservation.findFirst.mockResolvedValueOnce(withQueuedAndServed);
+
+    await expect(
+      h.service.settleReservationBill(
+        withQueuedAndServed.id,
+        { paymentMethod: PaymentProvider.CASH },
+        staffUser,
+      ),
+    ).rejects.toThrow('chưa phục vụ ra bàn');
+
+    // cancelQueuedItems cancels QUEUED items, recalculates bill to 200k and settles cleanly
+    const afterCancel = makeBillReservation({
+      invoices: [
+        {
+          id: 'inv-1',
+          invoiceCode: 'INV-001',
+          branchId: 'branch-1',
+          tableId: 't1',
+          discountAmount: 0,
+          status: InvoiceStatus.OPEN,
+          batches: [
+            {
+              batchNumber: 1,
+              items: [
+                {
+                  id: 'item-served',
+                  menuItemId: 'm1',
+                  quantity: 1,
+                  unitPrice: 200000,
+                  subtotal: 200000,
+                  status: KitchenItemStatus.SERVED,
+                  menuItem: { id: 'm1', name: 'Lẩu Hải Sản', imageUrl: null },
+                },
+                {
+                  id: 'item-queued',
+                  menuItemId: 'm2',
+                  quantity: 1,
+                  unitPrice: 100000,
+                  subtotal: 100000,
+                  status: KitchenItemStatus.CANCELLED,
+                  menuItem: { id: 'm2', name: 'Gỏi Cuốn', imageUrl: null },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+
+    h.prisma.reservation.findFirst
+      .mockResolvedValueOnce(withQueuedAndServed)
+      .mockResolvedValueOnce(afterCancel)
+      .mockResolvedValueOnce({ ...afterCancel, status: ReservationStatus.COMPLETED });
+    h.prisma.invoice.findMany.mockResolvedValueOnce([
+      { id: 'inv-1', tableId: 't1', discountAmount: 0 },
+    ]);
+    h.prisma.invoice.findUnique.mockResolvedValueOnce(afterCancel.invoices[0]);
+    h.prisma.invoice.update.mockResolvedValueOnce({
+      id: 'inv-1',
+      subtotal: 200000,
+      finalAmount: 200000,
+    });
+    h.tx.reservation.findUnique.mockResolvedValueOnce(afterCancel);
+
+    const settled = await h.service.settleReservationBill(
+      withQueuedAndServed.id,
+      { paymentMethod: PaymentProvider.CASH, cancelQueuedItems: true },
+      staffUser,
+    );
+
+    const cancelCall = h.prisma.orderItem.updateMany.mock.calls[0] as [
+      {
+        where: { batch: { invoiceId: { in: string[] } }; status: KitchenItemStatus };
+        data: { status: KitchenItemStatus };
+      },
+    ];
+    expect(cancelCall[0].where).toEqual({
+      batch: { invoiceId: { in: ['inv-1'] } },
+      status: KitchenItemStatus.QUEUED,
+    });
+    expect(cancelCall[0].data.status).toBe(KitchenItemStatus.CANCELLED);
+    const payCall = h.tx.paymentTransaction.create.mock.calls[0] as [
+      { data: { amount: number } },
+    ];
+    expect(payCall[0].data.amount).toBe(50000);
+    expect(settled.isSettled).toBe(true);
   });
 });

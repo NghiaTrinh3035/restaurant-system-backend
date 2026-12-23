@@ -219,6 +219,23 @@ export function computeBatchesFoodTotal(batches: BillInvoiceBatchLike[] | undefi
   return total;
 }
 
+function summarizeUnservedBillItems(items: ReservationBillItem[]) {
+  let queuedCount = 0;
+  let preparingCount = 0;
+  let readyCount = 0;
+  for (const item of items) {
+    if (item.status === KitchenItemStatus.QUEUED) queuedCount += 1;
+    else if (item.status === KitchenItemStatus.PREPARING) preparingCount += 1;
+    else if (item.status === KitchenItemStatus.READY) readyCount += 1;
+  }
+  return {
+    queuedCount,
+    preparingCount,
+    readyCount,
+    totalUnserved: queuedCount + preparingCount + readyCount,
+  };
+}
+
 export function computeReservationBillBreakdown(reservation: BillReservationSource) {
   const latestInvoice = reservation.invoices?.[0] ?? null;
   const invoiceBatches = latestInvoice?.batches ?? [];
@@ -281,11 +298,13 @@ export function computeReservationBillBreakdown(reservation: BillReservationSour
     totalFoodAmount - discountAmount - depositAmount - settlementAmount,
   );
   const isSettled = remainingAmount === 0 || reservation.status === ReservationStatus.COMPLETED;
+  const unservedSummary = summarizeUnservedBillItems(items);
 
   return {
     activeInvoiceId: latestInvoice?.id || null,
     activeInvoiceCode: latestInvoice?.invoiceCode || null,
     items,
+    unservedSummary,
     totalFoodAmount,
     discountAmount,
     depositAmount,
@@ -401,6 +420,31 @@ export interface ClosedInvoiceSummary {
   branchId: string;
   tableId: string;
   finalAmount: number;
+}
+
+export async function recomputeInvoiceTotalsById(
+  client: {
+    invoice?: {
+      findUnique: Prisma.TransactionClient['invoice']['findUnique'];
+      update: Prisma.TransactionClient['invoice']['update'];
+    };
+  },
+  invoiceId: string,
+) {
+  if (!client.invoice) return null;
+
+  const invoice = await client.invoice.findUnique({
+    where: { id: invoiceId },
+    include: { batches: { include: { items: true } } },
+  });
+  if (!invoice) return null;
+
+  const subtotal = computeBatchesFoodTotal(invoice.batches);
+  const finalAmount = Math.max(0, subtotal - Number(invoice.discountAmount || 0));
+  return client.invoice.update({
+    where: { id: invoiceId },
+    data: { subtotal, finalAmount },
+  });
 }
 
 export async function closeReservationInvoicesInTx(
