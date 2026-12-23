@@ -22,6 +22,7 @@ import {
 import { QueryKitchenQueueDto } from '../dtos/query-kitchen-queue.dto';
 import { UpdateKitchenItemStatusDto } from '../dtos/update-kitchen-item-status.dto';
 import { UpdateKitchenBatchStatusDto } from '../dtos/update-kitchen-batch-status.dto';
+import { recomputeInvoiceTotalsById } from 'src/modules/reservations/helpers/reservation-bill.helper';
 
 type DineInBatchPayload = Prisma.OrderBatchGetPayload<{
   include: {
@@ -267,6 +268,13 @@ export class KitchenService {
       },
     });
 
+    await this.syncInvoiceTotalsAfterItemCancel(
+      dto.status,
+      item.batch.invoiceId,
+      item.batch.branchId,
+      item.batch.tableId,
+    );
+
     try {
       this.tablesGateway.notifyKitchenItemStatusChanged(
         item.batch.branchId,
@@ -413,6 +421,24 @@ export class KitchenService {
       { status },
       user,
     );
+  }
+
+  private async syncInvoiceTotalsAfterItemCancel(
+    nextStatus: KitchenItemStatus,
+    invoiceId: string | null | undefined,
+    branchId: string,
+    tableId: string,
+  ): Promise<void> {
+    if (nextStatus !== KitchenItemStatus.CANCELLED || !invoiceId) return;
+
+    const updatedInvoice = await recomputeInvoiceTotalsById(this.prisma, invoiceId);
+    if (!updatedInvoice) return;
+
+    try {
+      this.tablesGateway.notifyTableBillUpdated?.(branchId, tableId, updatedInvoice);
+    } catch {
+      // Bỏ qua lỗi socket
+    }
   }
 
   private assertInvoiceOpenForKitchen(
