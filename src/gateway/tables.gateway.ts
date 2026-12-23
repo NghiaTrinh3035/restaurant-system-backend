@@ -583,9 +583,11 @@ export class TablesGateway
    */
   notifyTableInvoiceClosed(branchId: string, tableId: string, data: unknown) {
     const branchStaffRoom = `branch-staff:${branchId}`;
+    const kitchenRoom = `kitchen:branch:${branchId}`;
     const tableRoom = `table:${tableId}`;
 
     this.server.to(branchStaffRoom).emit('table:invoice_closed', data);
+    this.server.to(kitchenRoom).emit('table:invoice_closed', data);
     this.server.to(tableRoom).emit('table:invoice_closed', data);
   }
 

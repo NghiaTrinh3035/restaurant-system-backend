@@ -1,5 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
-import { InvoiceStatus, Prisma } from '@prisma/client';
+import { InvoiceStatus, KitchenItemStatus, Prisma } from '@prisma/client';
 
 /** Múi giờ vận hành của nhà hàng */
 export const RESTAURANT_TIMEZONE = 'Asia/Ho_Chi_Minh';
@@ -8,6 +8,43 @@ export const ACTIVE_INVOICE_STATUSES: InvoiceStatus[] = [
   InvoiceStatus.OPEN,
   InvoiceStatus.PAYMENT_PENDING,
 ];
+
+export const OPEN_KITCHEN_ITEM_STATUSES: KitchenItemStatus[] = [
+  KitchenItemStatus.QUEUED,
+  KitchenItemStatus.PREPARING,
+  KitchenItemStatus.READY,
+];
+
+/**
+ * Đồng bộ trạng thái các món bếp còn dang dở khi hóa đơn bàn đóng lại:
+ * - Hóa đơn đã thanh toán (PAID) -> đánh dấu SERVED để khớp doanh thu và rời hàng đợi bếp.
+ * - Hóa đơn bị hủy (CANCELLED) -> đánh dấu CANCELLED để bếp dừng chế biến.
+ */
+export async function finalizeKitchenItemsForClosedInvoiceInTx(
+  tx: Prisma.TransactionClient,
+  invoiceId: string,
+  closedStatus: InvoiceStatus,
+  closedAt: Date,
+): Promise<void> {
+  if (!tx.orderItem) return;
+
+  const isCancelled = closedStatus === InvoiceStatus.CANCELLED;
+  await tx.orderItem.updateMany({
+    where: {
+      batch: { invoiceId },
+      status: { in: OPEN_KITCHEN_ITEM_STATUSES },
+    },
+    data: isCancelled
+      ? {
+          status: KitchenItemStatus.CANCELLED,
+          cancelledReason: 'Hóa đơn bàn đã bị hủy',
+        }
+      : {
+          status: KitchenItemStatus.SERVED,
+          servedAt: closedAt,
+        },
+  });
+}
 
 export const ACTIVE_INVOICE_INCLUDE = {
   table: { select: { id: true, tableNumber: true, floor: true } },

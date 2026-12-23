@@ -75,6 +75,7 @@ function createHarness() {
     },
     orderItem: {
       createMany: jest.fn().mockResolvedValue({ count: 1 }),
+      updateMany: jest.fn().mockResolvedValue({ count: 1 }),
     },
     paymentTransaction: {
       updateMany: jest.fn().mockResolvedValue({ count: 0 }),
@@ -509,6 +510,34 @@ describe('DineInService', () => {
       expect(firstCall[0].data.status).toBe(InvoiceStatus.PAID);
       expect(firstCall[0].data.paymentMethod).toBe('CASH');
       expect(secondCall[0].data.status).toBe(InvoiceStatus.CANCELLED);
+      expect(h.tx.orderItem.updateMany).toHaveBeenCalledTimes(2);
+      const firstKitchenFinalize = h.tx.orderItem.updateMany.mock.calls[0] as [
+        {
+          where: { batch: { invoiceId: string }; status: { in: KitchenItemStatus[] } };
+          data: { status: KitchenItemStatus; servedAt?: Date };
+        },
+      ];
+      const secondKitchenFinalize = h.tx.orderItem.updateMany.mock.calls[1] as [
+        {
+          where: { batch: { invoiceId: string }; status: { in: KitchenItemStatus[] } };
+          data: { status: KitchenItemStatus; cancelledReason?: string };
+        },
+      ];
+      expect(firstKitchenFinalize[0].where).toEqual({
+        batch: { invoiceId: 'inv-1' },
+        status: {
+          in: [KitchenItemStatus.QUEUED, KitchenItemStatus.PREPARING, KitchenItemStatus.READY],
+        },
+      });
+      expect(firstKitchenFinalize[0].data.status).toBe(KitchenItemStatus.SERVED);
+      expect(firstKitchenFinalize[0].data.servedAt).toBeInstanceOf(Date);
+      expect(secondKitchenFinalize[0].where).toEqual({
+        batch: { invoiceId: 'inv-2' },
+        status: {
+          in: [KitchenItemStatus.QUEUED, KitchenItemStatus.PREPARING, KitchenItemStatus.READY],
+        },
+      });
+      expect(secondKitchenFinalize[0].data.status).toBe(KitchenItemStatus.CANCELLED);
       expect(h.tablesGateway.notifyTableInvoiceClosed).toHaveBeenCalledTimes(2);
     });
   });
