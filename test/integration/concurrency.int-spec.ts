@@ -203,7 +203,7 @@ describe('Concurrency & Idempotency (real PostgreSQL + Redis)', () => {
     expect(transactions).toHaveLength(1);
     expect(transactions[0].status).toBe(PaymentStatus.SUCCESS);
     expect(transactions[0].gatewayTransId).toBe('sepay-tx-001');
-    expect(Number(transactions[0].amount)).toBe(300000);
+    expect(Number(transactions[0].amount)).toBe(60000);
 
     const reservation = await ctx.prisma.reservation.findUnique({
       where: { id: reservationId },

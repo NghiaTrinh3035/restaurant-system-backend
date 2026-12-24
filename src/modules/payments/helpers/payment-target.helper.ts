@@ -22,6 +22,7 @@ import {
   RESERVATION_INVOICES_BILL_INCLUDE,
   buildReservationInvoiceMailPayload,
   computeReservationBillBreakdown,
+  computeReservationDepositAmount,
 } from 'src/modules/reservations/helpers/reservation-bill.helper';
 import { CreatePaymentDto } from '../dto/create-payment.dto';
 
@@ -245,7 +246,7 @@ async function resolveReservationTarget(
       throw new BadRequestException('Đơn đặt bàn chưa có món đặt trước để thanh toán.');
     }
     return {
-      amount: totalPreOrderAmount,
+      amount: computeReservationDepositAmount(totalPreOrderAmount),
       orderInfo: `Thanh toan dat ban ${reservation.reservationCode}`,
       reservationId: reservation.id,
       pickupOrderId: null,

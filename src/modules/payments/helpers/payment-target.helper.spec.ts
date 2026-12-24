@@ -202,7 +202,7 @@ describe('payment-target.helper', () => {
         },
         ownerUser,
       );
-      expect(depositTarget.amount).toBe(240000);
+      expect(depositTarget.amount).toBe(50000);
 
       resFindUnique.mockResolvedValueOnce({
         id: 'res-1',
