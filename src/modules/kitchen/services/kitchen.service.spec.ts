@@ -1,5 +1,5 @@
 import { BadRequestException, ForbiddenException, NotFoundException } from '@nestjs/common';
-import { KitchenItemStatus, PickupOrderStatus, Role } from '@prisma/client';
+import { InvoiceStatus, KitchenItemStatus, PickupOrderStatus, Role } from '@prisma/client';
 import type { ICurrentUser } from 'src/core/common/interfaces/current-user.interface';
 import { TablesGateway } from 'src/gateway/tables.gateway';
 import { NotificationsService } from 'src/modules/notifications/services/notifications.service';
@@ -305,5 +305,38 @@ describe('KitchenService (KDS Queue, Item Lifecycle & Branch Scope)', () => {
       { status: PickupOrderStatus.READY },
       kitchenUser,
     );
+  });
+
+  it('blocks kitchen item and batch updates when the parent invoice is already PAID or CANCELLED', async () => {
+    mockPrisma.orderItem.findUnique.mockResolvedValueOnce({
+      id: 'i-closed',
+      status: KitchenItemStatus.QUEUED,
+      batch: {
+        branchId: 'branch-1',
+        tableId: 't1',
+        table: { tableNumber: 'B101' },
+        invoice: { id: 'inv-1', status: InvoiceStatus.PAID },
+      },
+      menuItem: { name: 'Phở Bò' },
+    });
+    await expect(
+      service.updateOrderItemStatus('i-closed', { status: KitchenItemStatus.PREPARING }, kitchenUser),
+    ).rejects.toThrow(BadRequestException);
+
+    mockPrisma.orderBatch.findUnique.mockResolvedValueOnce({
+      id: 'b-closed',
+      branchId: 'branch-1',
+      tableId: 't1',
+      batchNumber: 1,
+      table: { tableNumber: 'B101' },
+      invoice: { id: 'inv-2', status: InvoiceStatus.CANCELLED },
+      items: [{ id: 'i1', status: KitchenItemStatus.QUEUED }],
+    });
+    await expect(
+      service.updateOrderBatchStatus('b-closed', { status: KitchenItemStatus.PREPARING }, kitchenUser),
+    ).rejects.toThrow(BadRequestException);
+
+    expect(mockPrisma.orderItem.update).not.toHaveBeenCalled();
+    expect(mockPrisma.orderItem.updateMany).not.toHaveBeenCalled();
   });
 });

@@ -7,6 +7,8 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import {
+  InvoiceStatus,
+  KitchenItemStatus,
   PaymentProvider,
   PaymentPurpose,
   PaymentStatus,
@@ -29,6 +31,7 @@ import {
   buildReservationInvoiceMailPayload,
   closeReservationInvoicesInTx,
   computeReservationBillBreakdown,
+  recomputeInvoiceTotalsById,
 } from '../helpers/reservation-bill.helper';
 import { ReservationsService } from './reservations.service';
 
@@ -120,7 +123,14 @@ export class ReservationBillingService {
       throw new BadRequestException('Đơn đặt bàn không ở trạng thái hợp lệ để quyết toán hóa đơn.');
     }
 
-    const bill = await this.getReservationBill(reservation.id, user);
+    let bill = await this.getReservationBill(reservation.id, user);
+
+    this.assertUnservedItemsHandled(bill.unservedSummary, dto);
+
+    if (dto.cancelQueuedItems && bill.unservedSummary.queuedCount > 0) {
+      await this.cancelQueuedItemsForReservation(reservation.id, reservation.branchId);
+      bill = await this.getReservationBill(reservation.id, user);
+    }
 
     if (dto.paymentMethod === PaymentProvider.MOMO || dto.paymentMethod === PaymentProvider.SEPAY) {
       if (bill.remainingAmount <= 0) {
@@ -277,5 +287,65 @@ export class ReservationBillingService {
     }
 
     return updatedBill;
+  }
+
+  private assertUnservedItemsHandled(
+    summary: {
+      queuedCount: number;
+      preparingCount: number;
+      readyCount: number;
+      totalUnserved: number;
+    },
+    dto: SettleBillDto,
+  ): void {
+    const remainingUnserved = dto.cancelQueuedItems
+      ? summary.preparingCount + summary.readyCount
+      : summary.totalUnserved;
+
+    if (remainingUnserved > 0 && !dto.confirmUnservedItems) {
+      throw new BadRequestException(
+        `Vẫn còn ${remainingUnserved} món chưa phục vụ ra bàn (chờ bếp: ${summary.queuedCount}, đang nấu: ${summary.preparingCount}, đã xong chờ bưng: ${summary.readyCount}). Vui lòng hủy món chưa làm hoặc xác nhận trước khi quyết toán.`,
+      );
+    }
+  }
+
+  private async cancelQueuedItemsForReservation(
+    reservationId: string,
+    branchId: string,
+  ): Promise<void> {
+    const openInvoices = await this.prisma.invoice.findMany({
+      where: {
+        reservationId,
+        status: { in: [InvoiceStatus.OPEN, InvoiceStatus.PAYMENT_PENDING] },
+      },
+      select: { id: true, tableId: true, discountAmount: true },
+    });
+    if (openInvoices.length === 0) return;
+
+    const invoiceIds = openInvoices.map((inv) => inv.id);
+    await this.prisma.orderItem.updateMany({
+      where: {
+        batch: { invoiceId: { in: invoiceIds } },
+        status: KitchenItemStatus.QUEUED,
+      },
+      data: {
+        status: KitchenItemStatus.CANCELLED,
+        cancelledReason: 'Hủy món chưa làm khi quyết toán hóa đơn',
+      },
+    });
+
+    for (const inv of openInvoices) {
+      const updatedInvoice = await recomputeInvoiceTotalsById(this.prisma, inv.id);
+      if (!updatedInvoice) continue;
+      try {
+        this.tablesGateway.notifyTableBillUpdated?.(branchId, inv.tableId, updatedInvoice);
+        this.tablesGateway.notifyKitchenItemStatusChanged?.(branchId, inv.tableId, {
+          invoiceId: inv.id,
+          status: KitchenItemStatus.CANCELLED,
+        });
+      } catch {
+        // Bỏ qua lỗi phát sóng socket nếu có
+      }
+    }
   }
 }

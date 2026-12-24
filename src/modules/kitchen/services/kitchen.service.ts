@@ -22,6 +22,7 @@ import {
 import { QueryKitchenQueueDto } from '../dtos/query-kitchen-queue.dto';
 import { UpdateKitchenItemStatusDto } from '../dtos/update-kitchen-item-status.dto';
 import { UpdateKitchenBatchStatusDto } from '../dtos/update-kitchen-batch-status.dto';
+import { recomputeInvoiceTotalsById } from 'src/modules/reservations/helpers/reservation-bill.helper';
 
 type DineInBatchPayload = Prisma.OrderBatchGetPayload<{
   include: {
@@ -224,6 +225,8 @@ export class KitchenService {
       'Bạn không có quyền thao tác trên bếp của chi nhánh khác.',
     );
 
+    this.assertInvoiceOpenForKitchen(item.batch.invoice?.status, 'trạng thái món');
+
     if (
       item.status === KitchenItemStatus.CANCELLED ||
       item.status === KitchenItemStatus.SERVED
@@ -264,6 +267,13 @@ export class KitchenService {
         menuItem: { select: { id: true, name: true, imageUrl: true } },
       },
     });
+
+    await this.syncInvoiceTotalsAfterItemCancel(
+      dto.status,
+      item.batch.invoiceId,
+      item.batch.branchId,
+      item.batch.tableId,
+    );
 
     try {
       this.tablesGateway.notifyKitchenItemStatusChanged(
@@ -316,6 +326,7 @@ export class KitchenService {
       include: {
         items: true,
         table: true,
+        invoice: { select: { id: true, status: true } },
       },
     });
 
@@ -328,6 +339,8 @@ export class KitchenService {
       batch.branchId,
       'Bạn không có quyền thao tác trên bếp của chi nhánh khác.',
     );
+
+    this.assertInvoiceOpenForKitchen(batch.invoice?.status, 'trạng thái đợt gọi món');
 
     const sourceStatuses = KITCHEN_ITEM_SOURCE_STATUSES[dto.status];
     const hasEligibleItem = batch.items.some((item) => sourceStatuses.includes(item.status));
@@ -408,6 +421,35 @@ export class KitchenService {
       { status },
       user,
     );
+  }
+
+  private async syncInvoiceTotalsAfterItemCancel(
+    nextStatus: KitchenItemStatus,
+    invoiceId: string | null | undefined,
+    branchId: string,
+    tableId: string,
+  ): Promise<void> {
+    if (nextStatus !== KitchenItemStatus.CANCELLED || !invoiceId) return;
+
+    const updatedInvoice = await recomputeInvoiceTotalsById(this.prisma, invoiceId);
+    if (!updatedInvoice) return;
+
+    try {
+      this.tablesGateway.notifyTableBillUpdated?.(branchId, tableId, updatedInvoice);
+    } catch {
+      // Bỏ qua lỗi socket
+    }
+  }
+
+  private assertInvoiceOpenForKitchen(
+    invoiceStatus: InvoiceStatus | undefined,
+    targetLabel: string,
+  ): void {
+    if (invoiceStatus === InvoiceStatus.PAID || invoiceStatus === InvoiceStatus.CANCELLED) {
+      throw new BadRequestException(
+        `Hóa đơn bàn đã đóng hoặc đã thanh toán, không thể cập nhật ${targetLabel}.`,
+      );
+    }
   }
 
   private resolveBranchId(queryBranchId?: string, user?: ICurrentUser): string {

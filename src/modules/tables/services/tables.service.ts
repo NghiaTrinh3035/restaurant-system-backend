@@ -19,6 +19,7 @@ import {
   getLocalNow,
   toDateOnly,
 } from 'src/modules/reservations/helpers/reservation.helper';
+import { finalizeKitchenItemsForClosedInvoiceInTx } from 'src/modules/dine-in/helpers/dine-in.helper';
 import {
   buildCurrentReservationMap,
   buildNextReservationMap,
@@ -891,6 +892,7 @@ status: dto.status,
         },
       });
       if (invClaim.count > 0) {
+        await finalizeKitchenItemsForClosedInvoiceInTx(tx, inv.id, nextInvoiceStatus, closedAt);
         closedInvoices.push({
           id: inv.id,
           branchId: inv.branchId,

@@ -96,7 +96,7 @@ describe('End-to-end reservation flow & branch RBAC (real PostgreSQL + Redis)', 
     const reservationCode = reserveBody.data.reservationCode;
     const depositTxCode = reserveBody.data.payment.transactionCode;
     expect(reserveBody.data.status).toBe(ReservationStatus.AWAITING_PAYMENT);
-    expect(reserveBody.data.payment.amount).toBe(300000);
+    expect(reserveBody.data.payment.amount).toBe(60000);
     expect(reserveBody.data.payUrl).toBe(`https://sepay.test/checkout/${depositTxCode}`);
 
     const ipnRes = await request(server)
@@ -110,13 +110,13 @@ describe('End-to-end reservation flow & branch RBAC (real PostgreSQL + Redis)', 
           id: 'e2e-sepay-ord',
           order_invoice_number: depositTxCode,
           order_status: 'CAPTURED',
-          order_amount: 300000,
+          order_amount: 60000,
           order_currency: 'VND',
         },
         transaction: {
           transaction_id: 'e2e-sepay-tx',
           transaction_status: 'APPROVED',
-          transaction_amount: 300000,
+          transaction_amount: 60000,
           transaction_currency: 'VND',
         },
       });
@@ -163,15 +163,27 @@ describe('End-to-end reservation flow & branch RBAC (real PostgreSQL + Redis)', 
       }>
     ).data;
     expect(billBefore.totalFoodAmount).toBe(450000);
-    expect(billBefore.depositAmount).toBe(300000);
-    expect(billBefore.remainingAmount).toBe(150000);
+    expect(billBefore.depositAmount).toBe(60000);
+    expect(billBefore.remainingAmount).toBe(390000);
     expect(billBefore.isSettled).toBe(false);
+
+    const blockedSettleRes = await request(server)
+      .post(`/api/reservations/${reservationId}/settle`)
+      .set('Authorization', `Bearer ${fixtures.staffA.token}`)
+      .set('X-Forwarded-For', '10.2.0.6')
+      .send({ paymentMethod: PaymentProvider.CASH, note: 'Unconfirmed unserved items' });
+
+    expect(blockedSettleRes.status).toBe(400);
 
     const settleRes = await request(server)
       .post(`/api/reservations/${reservationId}/settle`)
       .set('Authorization', `Bearer ${fixtures.staffA.token}`)
-      .set('X-Forwarded-For', '10.2.0.6')
-      .send({ paymentMethod: PaymentProvider.CASH, note: 'Paid remaining balance' });
+      .set('X-Forwarded-For', '10.2.0.7')
+      .send({
+        paymentMethod: PaymentProvider.CASH,
+        note: 'Paid remaining balance',
+        confirmUnservedItems: true,
+      });
 
     expect(settleRes.status).toBe(200);
     const settledBill = (
@@ -186,8 +198,8 @@ describe('End-to-end reservation flow & branch RBAC (real PostgreSQL + Redis)', 
     ).data;
     expect(settledBill.status).toBe(ReservationStatus.COMPLETED);
     expect(settledBill.totalFoodAmount).toBe(450000);
-    expect(settledBill.depositAmount).toBe(300000);
-    expect(settledBill.settlementAmount).toBe(150000);
+    expect(settledBill.depositAmount).toBe(60000);
+    expect(settledBill.settlementAmount).toBe(390000);
     expect(settledBill.remainingAmount).toBe(0);
     expect(settledBill.isSettled).toBe(true);
 
@@ -210,11 +222,11 @@ describe('End-to-end reservation flow & branch RBAC (real PostgreSQL + Redis)', 
     expect(dbPayments).toHaveLength(2);
     expect(dbPayments[0].purpose).toBe(PaymentPurpose.RESERVATION_DEPOSIT);
     expect(dbPayments[0].status).toBe(PaymentStatus.SUCCESS);
-    expect(Number(dbPayments[0].amount)).toBe(300000);
+    expect(Number(dbPayments[0].amount)).toBe(60000);
     expect(dbPayments[1].purpose).toBe(PaymentPurpose.RESERVATION_SETTLEMENT);
     expect(dbPayments[1].provider).toBe(PaymentProvider.CASH);
     expect(dbPayments[1].status).toBe(PaymentStatus.SUCCESS);
-    expect(Number(dbPayments[1].amount)).toBe(150000);
+    expect(Number(dbPayments[1].amount)).toBe(390000);
   });
 
   it('returns HTTP 403 when branch A staff tries to access a branch B reservation', async () => {

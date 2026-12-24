@@ -9,6 +9,7 @@ import {
 import {
   computeBatchesFoodTotal,
   computeReservationBillBreakdown,
+  computeReservationDepositAmount,
 } from './reservation-bill.helper';
 
 describe('ReservationBillHelper (Deposit Deduction & Settlement)', () => {
@@ -132,5 +133,17 @@ describe('ReservationBillHelper (Deposit Deduction & Settlement)', () => {
     expect(breakdown.totalFoodAmount).toBe(200000);
     expect(breakdown.remainingAmount).toBe(0);
     expect(breakdown.isSettled).toBe(true);
+  });
+
+  it.each([
+    [40500, 40500],
+    [50000, 50000],
+    [150000, 50000],
+    [250000, 50000],
+    [500000, 100000],
+    [618000, 123000],
+    [624900, 124000],
+  ])('computes reservation deposit for pre-order total %i as %i', (total, expected) => {
+    expect(computeReservationDepositAmount(total)).toBe(expected);
   });
 });
