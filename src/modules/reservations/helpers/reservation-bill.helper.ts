@@ -11,6 +11,20 @@ import { hasReservationStarted } from './reservation.helper';
 import { buildReservationQrImageUrl, buildReservationQrPayload } from './reservation-qr.helper';
 import { finalizeKitchenItemsForClosedInvoiceInTx } from 'src/modules/dine-in/helpers/dine-in.helper';
 
+export const RESERVATION_MIN_DEPOSIT = 50_000;
+export const RESERVATION_DEPOSIT_RATE = 0.2;
+
+/**
+ * Cọc = max(50.000đ, 20% tiền món làm tròn xuống hàng nghìn); đơn món ≤ 50.000đ cọc đủ tổng tiền món.
+ */
+export function computeReservationDepositAmount(totalPreOrderAmount: number): number {
+  if (totalPreOrderAmount <= RESERVATION_MIN_DEPOSIT) {
+    return totalPreOrderAmount;
+  }
+  const rateAmount = Math.floor((totalPreOrderAmount * RESERVATION_DEPOSIT_RATE) / 1000) * 1000;
+  return Math.max(RESERVATION_MIN_DEPOSIT, rateAmount);
+}
+
 export const RESERVATION_FULL_INCLUDE = {
   branch: true,
   tableType: true,
